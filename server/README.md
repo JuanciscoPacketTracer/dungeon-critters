@@ -171,10 +171,10 @@ para desplegar recuperación ni exponer el reenvío sin esas comprobaciones.
 
 La migración `007_ip_request_limits.sql` y los permisos/RLS de su tabla deben
 preceder al backend nuevo. `DUNGEON_CRITTERS_TRUSTED_PROXIES` contiene una lista
-de direcciones o redes CIDR separadas por comas. Sin configuración, el backend
-de `config.ru` devuelve 503 al iniciar sesión y reenviar verificación; ranking,
-juego local y renovación de sesiones no dependen de ese ajuste. Se rechazan
-redes que confíen en todas las direcciones. El servidor solo acepta cabeceras
+de direcciones o redes CIDR separadas por comas. Si la variable no está
+configurada, `config.ru` inicia sin limitador por IP para no devolver 503 en
+login; configúrela en producción para habilitar el límite. Se rechazan redes
+que confíen en todas las direcciones. El servidor solo acepta cabeceras
 reenviadas desde un peer configurado y recorre `X-Forwarded-For` desde la
 derecha hasta el primer salto no confiable.
 

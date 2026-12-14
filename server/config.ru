@@ -24,7 +24,9 @@ end
 
 run DungeonCritters::OpaqueSaves::App.new(
   fallback: DungeonCritters::Server::App.new(
-    client_address: client_address, require_ip_limit: true, enable_recovery: recovery_config == 'true'
+    client_address: client_address,
+    require_ip_limit: !client_address.nil?,
+    enable_recovery: recovery_config == 'true'
   ),
   compatible_build: build
 )
