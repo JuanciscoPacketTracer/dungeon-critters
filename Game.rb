@@ -3,6 +3,7 @@ if ARGV.first == 'gem'
 elsif ARGV.first == 'bundle'
   require './lib/__bundle.rb'
 else
+  require_relative 'online_environment'
   psdk_path =
     (Dir.exist?('pokemonsdk') && File.expand_path('pokemonsdk')) ||
     (ENV['PSDK_BINARY_PATH'] && File.join(ENV['PSDK_BINARY_PATH'].tr('\\', '/'), 'pokemonsdk')) ||

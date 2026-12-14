@@ -14,6 +14,8 @@ Desde la raíz del repositorio:
 
 Ese es el mismo comando que usa Pokémon Studio (`cmd.exe /c psdk.bat debug`), así
 que las funciones online ya están disponibles al abrir el proyecto normalmente.
+`Game.rb` aplica los valores por defecto antes de cargar PSDK, de modo que
+aunque Studio regenere `psdk.bat`, la configuración online no se pierde.
 `psdk-online.bat` se conserva como alias compatible y para el modo de
 verificación.
 
