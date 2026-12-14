@@ -9,6 +9,9 @@ module DungeonCritters
     class LeaderboardScreen
       PAGE_SIZE = 20
       ENTRY_FIELDS = %w[position alias medals species_caught play_time_seconds accepted_at is_self].freeze
+      OPTIONAL_ENTRY_FIELDS = %w[party].freeze
+      PARTY_FIELDS = %w[species_id form female shiny egg].freeze
+      MAX_PARTY_SIZE = 6
 
       attr_reader :state, :rows, :error, :next_cursor
 
@@ -45,7 +48,7 @@ module DungeonCritters
         @operation = nil
         @rows = []
         @next_cursor = nil
-        @error = "No se pudo consultar el ranking: #{error.message}"
+        @error = Text.get(:rank_query_error, error: error.message)
         @state = :error
         true
       end
@@ -102,7 +105,7 @@ module DungeonCritters
         @error = nil
         @next_cursor = nil
         @state = :loading
-        query = { 'limit' => PAGE_SIZE }
+        query = { 'limit' => PAGE_SIZE, 'include_party' => 1 }
         query['before'] = cursor unless cursor.nil?
         @operation = @transport.request_async(
           method: :get,
@@ -131,7 +134,7 @@ module DungeonCritters
       end
 
       def normalize_entry(entry)
-        require_exact_keys(entry, ENTRY_FIELDS, 'leaderboard entry')
+        require_entry_keys(entry)
         integer_fields = %w[position medals species_caught play_time_seconds]
         integer_fields.each do |field|
           value = entry[field]
@@ -150,10 +153,46 @@ module DungeonCritters
           species_caught: entry['species_caught'],
           play_time: format_play_time(entry['play_time_seconds']),
           accepted_at: entry['accepted_at'],
-          is_self: entry['is_self']
+          is_self: entry['is_self'],
+          party: normalize_party(entry['party'])
         }
       rescue ArgumentError
         raise ContractError, 'accepted_at must be a timestamp'
+      end
+
+      def normalize_party(value)
+        return [] if value.nil?
+        raise ContractError, 'party must be an array' unless value.is_a?(Array)
+        raise ContractError, 'party has too many members' if value.length > MAX_PARTY_SIZE
+
+        value.map do |member|
+          raise ContractError, 'party member must be an object' unless member.is_a?(Hash)
+          unless member.keys.sort == PARTY_FIELDS.sort
+            raise ContractError, 'party member has unknown or missing fields'
+          end
+
+          species_id = member.fetch('species_id')
+          form = member.fetch('form')
+          unless species_id.is_a?(Integer) && species_id.between?(0, 100_000) &&
+                 form.is_a?(Integer) && form.between?(0, 99)
+            raise ContractError, 'party member has an invalid species or form'
+          end
+          %w[female shiny egg].each do |field|
+            raise ContractError, "party member has an invalid #{field}" unless [true, false].include?(member.fetch(field))
+          end
+          member.transform_keys(&:to_s)
+        end
+      end
+
+      def require_entry_keys(entry)
+        raise ContractError, 'leaderboard entry must be an object' unless entry.is_a?(Hash)
+
+        unknown = entry.keys - (ENTRY_FIELDS + OPTIONAL_ENTRY_FIELDS)
+        missing = ENTRY_FIELDS - entry.keys
+        details = []
+        details << "unknown fields: #{unknown.sort.join(', ')}" unless unknown.empty?
+        details << "missing fields: #{missing.sort.join(', ')}" unless missing.empty?
+        raise ContractError, details.join('; ') unless details.empty?
       end
 
       def format_play_time(seconds)
@@ -175,6 +214,106 @@ module DungeonCritters
 
       class ApiResponseError < StandardError; end
       class ContractError < StandardError; end
+    end
+
+    # Six small animated critter icons for one leaderboard row.
+    #
+    # The source assets are 64x32 sheets (two 32x32 frames). They are drawn at
+    # half size so six icons fit in a 304px-wide book row.
+    class PartyIconStrip
+      FRAME_TICKS = 24
+      MAX_ICONS = LeaderboardScreen::MAX_PARTY_SIZE
+
+      # Headless tests do not load the PSDK graphics stack.
+      class NullSprite
+        attr_accessor :visible
+
+        def initialize(*_args); end
+
+        def zoom_x=(_value); end
+
+        def zoom_y=(_value); end
+
+        def bitmap=(_value); end
+
+        def nb_x=(_value); end
+
+        def sx=(_value); end
+
+        def set_position(*_args); end
+
+        def dispose; end
+      end
+
+      attr_reader :sprites
+
+      def initialize(viewport, zoom: 0.5)
+        sprite_class = defined?(SpriteSheet) ? SpriteSheet : NullSprite
+        @sprites = MAX_ICONS.times.map do
+          sprite = sprite_class.new(viewport, 2, 1)
+          sprite.zoom_x = zoom
+          sprite.zoom_y = zoom
+          sprite.visible = false
+          sprite
+        end
+        @signature = nil
+        @ticks = 0
+        @frame = 0
+      end
+
+      def data=(party)
+        party = [] unless party.is_a?(Array)
+        signature = party.map { |member| member.is_a?(Hash) ? member.sort_by { |key, _| key.to_s } : member }
+        return if signature == @signature
+
+        @signature = signature
+        @sprites.each_with_index do |sprite, index|
+          member = party[index]
+          bitmap = member.is_a?(Hash) ? bitmap_for(member) : nil
+          sprite.visible = !bitmap.nil?
+          next unless bitmap
+
+          sprite.bitmap = bitmap
+          sprite.nb_x = 2
+          sprite.sx = 0
+        end
+        @frame = 0
+        @ticks = 0
+      end
+
+      def update
+        return unless @sprites.any?(&:visible)
+
+        @ticks += 1
+        return if @ticks < FRAME_TICKS
+
+        @ticks = 0
+        @frame ^= 1
+        @sprites.each { |sprite| sprite.sx = @frame if sprite.visible }
+      end
+
+      def dispose
+        @sprites.each { |sprite| sprite.dispose if sprite.respond_to?(:dispose) }
+      end
+
+      private
+
+      def bitmap_for(member)
+        return nil unless defined?(RPG::Cache) && RPG::Cache.respond_to?(:b_icon)
+
+        filename = if defined?(PFM::Pokemon) && PFM::Pokemon.respond_to?(:icon_filename)
+                     PFM::Pokemon.icon_filename(
+                       member['species_id'], member['form'], member['female'], member['shiny'], member['egg']
+                     )
+                   end
+        RPG::Cache.b_icon(filename || '000')
+      rescue StandardError
+        begin
+          RPG::Cache.b_icon('000')
+        rescue StandardError
+          nil
+        end
+      end
     end
 
     class LeaderboardMenuEntry
@@ -208,6 +347,7 @@ module DungeonCritters
 
     if defined?(GamePlay::BaseCleanUpdate)
       class LeaderboardScene < GamePlay::BaseCleanUpdate
+        VISIBLE_ROWS = 3
         attr_reader :screen
 
         def initialize(transport)
@@ -228,7 +368,7 @@ module DungeonCritters
           return close if Input.trigger?(:B)
           return @screen.start_load if Input.trigger?(:A) && @screen.error?
           return scroll_rows(-1) if Input.trigger?(:UP) && @visible_offset.positive?
-          return scroll_rows(1) if Input.trigger?(:DOWN) && @visible_offset < @screen.rows.length - 8
+          return scroll_rows(1) if Input.trigger?(:DOWN) && @visible_offset < @screen.rows.length - VISIBLE_ROWS
           return navigate_page(-1) if Input.trigger?(:LEFT) && @screen.has_previous_page?
           return navigate_page(1) if Input.trigger?(:RIGHT) && @screen.has_next_page?
 
@@ -236,11 +376,19 @@ module DungeonCritters
         end
 
         def update_graphics
+          @base_ui&.update_background_animation
           @screen.update
           @status_text.text = status_text if @status_text
-          @row_texts&.each_with_index do |text, index|
+          @row_texts&.each_with_index do |texts, index|
             row = @screen.rows[@visible_offset + index]
-            text.text = row ? row_text(row) : ''
+            @row_windows[index].visible = !row.nil?
+            texts[0].text = row ? row_title(row) : ''
+            texts[1].text = row ? Time.iso8601(row[:accepted_at]).strftime('%Y-%m-%d') : ''
+            texts[2].text = row ? row_details(row) : ''
+            if @party_strips
+              @party_strips[index].data = row ? row[:party] : []
+              @party_strips[index].update
+            end
           end
           @page_text.text = page_text if @page_text
         end
@@ -249,35 +397,82 @@ module DungeonCritters
 
         def create_graphics
           create_viewport if respond_to?(:create_viewport, true)
-          @stack = UI::SpriteStack.new(@viewport)
-          @status_text = @stack.add_text(8, 8, 280, 24, '')
-          @row_texts = 8.times.map { |index| @stack.add_text(8, 36 + (index * 22), 280, 20, '') }
-          @page_text = @stack.add_text(8, 220, 280, 20, '')
+          book = defined?(DungeonCritters::Online::BookUI)
+          theme = book ? DungeonCritters::Online::BookUI : nil
+          @base_ui = if book
+                       theme.base(@viewport)
+                     else
+                       UI::GenericBase.new(@viewport, [], UI::GenericBase::DEFAULT_KEYS, hide_background_and_button: true)
+                     end
+          # The book page already provides the frame; the windows only host text.
+          @header_window = UI::Window.new(@viewport, 8, 2, 304, 40)
+          @row_windows = VISIBLE_ROWS.times.map { |index| UI::Window.new(@viewport, 8, 44 + (index * 53), 304, 50) }
+          @party_strips = @row_windows.each_with_index.map do |_window, row_index|
+            strip = PartyIconStrip.new(@viewport, zoom: 0.75)
+            strip.sprites.each_with_index do |sprite, icon_index|
+              sprite.set_position(138 + (icon_index * 26), 44 + (row_index * 53) + 17)
+              sprite.z = 30 if sprite.respond_to?(:z=)
+            end
+            strip
+          end
+          @footer_window = UI::Window.new(@viewport, 8, 205, 304, 34)
+          if book
+            [@header_window, *@row_windows, @footer_window].each do |window|
+              window.back_opacity = 0 if window.respond_to?(:back_opacity=)
+            end
+            theme.prepare_window(@header_window, font: theme::FONT_SEMI)
+            @status_text = theme.add_text(@header_window, 0, 0, 256, 22, '', font: theme::FONT_SEMI, style: :heading)
+            @decor_stack = UI::SpriteStack.new(@viewport)
+            theme.decorate(@decor_stack, 68, 42)
+            @row_texts = @row_windows.map do |window|
+              theme.prepare_window(window, font: theme::FONT_SMALL)
+              [
+                theme.add_text(window, 0, 0, 160, 16, ''),
+                theme.add_text(window, 168, 0, 76, 16, '', align: 2),
+                theme.add_text(window, 0, 17, 136, 12, '', font: theme::FONT_SMALL, style: :muted)
+              ]
+            end
+            theme.prepare_window(@footer_window, font: theme::FONT_SMALL)
+            @page_text = theme.add_text(@footer_window, 0, 0, 256, 14, '', font: theme::FONT_SMALL, style: :muted)
+            add_disposable(*@decor_stack.stack)
+          else
+            @status_text = @header_window.add_text(0, 0, 272, 16, '')
+            @row_texts = @row_windows.map do |window|
+              [
+                window.add_text(0, 0, 160, 16, ''),
+                window.add_text(168, 0, 76, 16, '', 2),
+                window.add_text(0, 17, 136, 12, '')
+              ]
+            end
+            @page_text = @footer_window.add_text(0, 0, 272, 16, '')
+          end
           @visible_offset = 0
           @screen.start_load
         end
 
         def status_text
-          return 'Consultando ranking...' if @screen.loading?
-          return "Error: #{@screen.error}" if @screen.error?
-          return 'No hay resultados todavía.' if @screen.rows.empty?
+          return Text.get(:rank_loading) if @screen.loading?
+          return Text.get(:rank_error, error: @screen.error) if @screen.error?
+          return Text.get(:rank_empty) if @screen.rows.empty?
 
-          'Ranking casual (score declarado; *: tu fila)'
+          Text.get(:rank_title)
         end
 
-        def row_text(row)
-          accepted_on = Time.iso8601(row[:accepted_at]).strftime('%Y-%m-%d')
+        def row_title(row)
           own_marker = row[:is_self] ? ' *' : ''
-          "#{row[:position]}.#{own_marker} #{row[:alias]}  Medallas: #{row[:medals]}  Especies: #{row[:species_caught]}  #{row[:play_time]}  #{accepted_on}"
+          "#{row[:position]}.#{own_marker} #{row[:alias]}"
+        end
+
+        def row_details(row)
+          Text.get(:rank_details, medals: row[:medals], species: row[:species_caught], time: row[:play_time])
         end
 
         def page_text
           controls = []
-          controls << 'Izquierda: anterior' if @screen.has_previous_page?
-          controls << 'Derecha: siguiente' if @screen.has_next_page?
-          controls << 'Arriba/abajo: posiciones' if @screen.rows.length > @row_texts.length
-          controls << 'A: reintentar' if @screen.error?
-          controls << 'B: volver'
+          controls << Text.get(:rank_pages) if @screen.has_previous_page? || @screen.has_next_page?
+          controls << Text.get(:rank_rows) if @screen.rows.length > VISIBLE_ROWS
+          controls << Text.get(:rank_retry) if @screen.error?
+          controls << Text.get(:back)
           controls.join(' | ')
         end
 
@@ -294,6 +489,8 @@ module DungeonCritters
 
         def close
           @screen.cancel
+          @party_strips&.each(&:dispose)
+          @party_strips = nil
           @running = false
           false
         end

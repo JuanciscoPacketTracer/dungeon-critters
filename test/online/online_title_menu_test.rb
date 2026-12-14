@@ -1,6 +1,8 @@
 # frozen_string_literal: true
 
 require_relative '../test_helper'
+require_relative '../support/online_ui_stub'
+require_relative '../support/controlled_transport'
 
 module GamePlay
   unless const_defined?(:BaseCleanUpdate)
@@ -27,6 +29,7 @@ module UI
         end
       end
       attr_reader :width, :texts
+      attr_accessor :visible
 
       def initialize(_viewport, _x, _y, width, _height)
         @width = width
@@ -251,6 +254,7 @@ class OnlineTitleMenuTest < Minitest::Test
       hub.update_graphics
       @scene_calls << hub
     end
+
     Input.online_title_test_key = :A
 
     scene.update_inputs
@@ -262,15 +266,367 @@ class OnlineTitleMenuTest < Minitest::Test
     Input.online_title_test_key = nil
   end
 
-  def test_cloud_history_creates_graphics_with_psdk_sprite_stack
+  def test_online_hub_and_profile_use_selected_language
+    old_language = ENV['TEST_GAME_LANGUAGE']
+    ENV['TEST_GAME_LANGUAGE'] = 'en'
+    hub = DungeonCritters::Online::OnlineHubScene.new
+    hub.send(:create_graphics)
+    assert_equal 'Account and cloud', hub.instance_variable_get(:@title_text).text
+    client = Object.new
+    client.define_singleton_method(:request_async) { |**| Object.new }
+    profile = DungeonCritters::Online::PublicProfileScene.new(client)
+    profile.send(:create_graphics)
+    assert_equal 'Loading profile...', profile.instance_variable_get(:@status)
+    assert_includes profile.instance_variable_get(:@window).texts.last.text, 'Esc/B: back'
+  ensure
+    ENV['TEST_GAME_LANGUAGE'] = old_language
+  end
+
+  def test_unverified_session_hides_cloud_options_and_explains_verification
+    transport = DungeonCritters::Online::ControlledTransport.new
+    auth = DungeonCritters::Online::GameAuth.new(transport: transport)
+    DungeonCritters::Online::GameAuthRuntime.configure(auth)
+    transport.enqueue_response(status: 200, headers: {}, body: JSON.generate(
+      'access_token' => 'restricted-access', 'refresh_token' => 'restricted-refresh', 'email_verified' => false
+    ))
+    assert auth.login(email: 'a', password: 'b').wait(2).success?
+    hub = DungeonCritters::Online::OnlineHubScene.new
+    actions = hub.instance_variable_get(:@options).map { |option| option.fetch(:action) }
+    assert_includes actions, :account
+    refute_includes actions, :cloud_saves
+    refute_includes actions, :profile
+    assert_equal DungeonCritters::Online::Text.get(:hub_verify_required), hub.send(:hub_status)
+  ensure
+    DungeonCritters::Online::GameAuthRuntime.clear_configuration
+  end
+
+  def test_cloud_history_creates_graphics_with_four_visible_rows
     scene = DungeonCritters::Online::CloudSaveScene.new(nil, 1, 'build')
     screen = scene.instance_variable_get(:@screen)
     screen.define_singleton_method(:start_load) { true }
 
     scene.send(:create_graphics)
 
-    assert_instance_of UI::SpriteStack, scene.instance_variable_get(:@stack)
-    assert_equal 8, scene.instance_variable_get(:@row_texts).length
+    assert_instance_of UI::Window, scene.instance_variable_get(:@window)
+    assert_equal 4, scene.instance_variable_get(:@row_texts).length
+  end
+
+  def test_cloud_menu_remains_available_without_an_online_session
+    menu = Class.new do
+      class << self
+        attr_reader :cloud_condition
+
+        def register_button(_action, &condition)
+          @cloud_condition = condition
+        end
+      end
+
+      attr_reader :opened
+
+      def call_scene(*arguments)
+        @opened = arguments
+      end
+    end
+    DungeonCritters::Online::CloudSaveMenuEntry.register_with(menu)
+    DungeonCritters::Online::GameAuthRuntime.stub(:configured?, false) do
+      DungeonCritters::Online::CloudSaveRuntime.stub(:configured?, false) do
+        assert menu.cloud_condition.call
+        DungeonCritters::Online::CloudSaveRuntime.stub(:local_slot, 3) do
+          DungeonCritters::Online::CloudSaveRuntime.stub(:client, nil) do
+            DungeonCritters::Online::CloudSaveRuntime.stub(:compatibility_id, nil) do
+              menu_instance = menu.new
+              menu_instance.open_cloud_saves
+              assert_equal [DungeonCritters::Online::CloudSaveScene, nil, 3, nil, false, true], menu_instance.opened
+            end
+          end
+        end
+      end
+    end
+  end
+
+  def test_offline_cloud_screen_shows_local_status_without_requesting_history
+    scene = DungeonCritters::Online::CloudSaveScene.new(nil, 3, nil, false, true)
+    scene.instance_variable_get(:@screen).define_singleton_method(:start_load) { raise 'unexpected network request' }
+    DungeonCritters::Online::GameAuthRuntime.stub(:configured?, false) do
+      DungeonCritters::Online::CloudSaveRuntime.stub(:slot_status, :pending) do
+        scene.send(:create_graphics)
+        scene.update_graphics
+        assert_equal DungeonCritters::Online::Text.get(:auth_unconfigured),
+                     scene.instance_variable_get(:@status_text).text.gsub(/\s+/, ' ')
+        assert_includes scene.instance_variable_get(:@slot_status_text).text, DungeonCritters::Online::Text.get(:slot_pending)
+      end
+    end
+  end
+
+  def test_restore_completion_clears_download_and_does_not_confirm_again
+    Dir.mktmpdir do |directory|
+      destination = File.join(directory, 'save-2')
+      payload = 'SAVE synthetic'
+      client = Object.new
+      client.define_singleton_method(:request_async) do |**_arguments|
+        Struct.new(:response) { def poll = response }.new(
+          Struct.new(:status, :body).new(200, '{"user_id":"account"}')
+        )
+      end
+      scene = DungeonCritters::Online::CloudSaveScene.new(client, 1, 'build', true)
+      screen = scene.instance_variable_get(:@screen)
+      screen.instance_variable_set(:@state, :downloaded)
+      screen.instance_variable_set(:@downloaded_version, {
+        'compatibility_id' => 'build', 'payload_base64' => Base64.strict_encode64(payload),
+        'payload_size' => payload.bytesize, 'payload_sha256' => Digest::SHA256.hexdigest(payload)
+      })
+      scene.instance_variable_set(:@confirming_restore, true)
+      restore = lambda do |document, slot:, account_id:|
+        assert_equal 1, slot
+        assert_equal 'account', account_id
+        DungeonCritters::Online::CloudSaveRestorer.new.restore(
+          document, destination: destination, expected_compatibility_id: 'build', save_header: 'SAVE', confirmed: true
+        )
+      end
+      headers = { 'Authorization' => 'Bearer synthetic' }
+      DungeonCritters::Online::CloudSaveRuntime.stub(:restore_version, restore) do
+        DungeonCritters::Online::GameAuthRuntime.stub(:authorization_headers, headers) do
+          scene.send(:restore_selected_version)
+          scene.update_graphics
+        end
+      end
+      assert_equal payload, File.binread(destination)
+      scene.update_graphics
+      refute scene.instance_variable_get(:@confirming_restore)
+      assert_nil screen.downloaded_version
+      assert_equal :ready, screen.state
+      assert_equal DungeonCritters::Online::Text.get(:restore_success, slot: 1), scene.instance_variable_get(:@status)
+    end
+  end
+
+  def test_cancelling_restore_keeps_history_available
+    scene = DungeonCritters::Online::CloudSaveScene.new(nil, 1, 'build')
+    screen = scene.instance_variable_get(:@screen)
+    screen.instance_variable_set(:@state, :downloaded)
+    screen.instance_variable_set(:@downloaded_version, { 'synthetic' => true })
+    scene.instance_variable_set(:@confirming_restore, true)
+    Input.online_title_test_key = :B
+    scene.update_inputs
+    assert_equal :ready, screen.state
+    assert_nil screen.downloaded_version
+    refute scene.instance_variable_get(:@confirming_restore)
+  ensure
+    Input.online_title_test_key = nil
+  end
+
+  def test_restore_does_not_replace_file_when_session_changes_during_profile_request
+    response = Struct.new(:status, :body).new(200, '{"user_id":"account"}')
+    client = Object.new
+    client.define_singleton_method(:request_async) do |**_arguments|
+      Struct.new(:response) { def poll = response }.new(response)
+    end
+    scene = DungeonCritters::Online::CloudSaveScene.new(client, 1, 'build', true)
+    screen = scene.instance_variable_get(:@screen)
+    screen.instance_variable_set(:@state, :downloaded)
+    screen.instance_variable_set(:@downloaded_version, { 'synthetic' => true })
+    scene.instance_variable_set(:@confirming_restore, true)
+    headers = { 'Authorization' => 'Bearer first' }
+    DungeonCritters::Online::GameAuthRuntime.stub(:authorization_headers, -> { headers }) do
+      scene.send(:restore_selected_version)
+      headers = { 'Authorization' => 'Bearer second' }
+      scene.update_graphics
+    end
+    assert_match(/session changed/, scene.instance_variable_get(:@status))
+    refute scene.instance_variable_get(:@confirming_restore)
+    assert_nil screen.downloaded_version
+  end
+
+  def test_restoration_is_not_offered_from_the_in_game_history
+    scene = DungeonCritters::Online::CloudSaveScene.new(nil, 1, 'build')
+    DungeonCritters::Online::CloudSaveRuntime.stub(:remote_restore_enabled?, true) do
+      scene.send(:activate_selection)
+      assert_equal DungeonCritters::Online::Text.get(:restore_title_only), scene.instance_variable_get(:@status)
+    end
+  end
+
+  def test_restore_messages_distinguish_pause_menu_from_a_misconfigured_launch
+    in_game = DungeonCritters::Online::CloudSaveScene.new(nil, 1, 'build')
+    assert_equal DungeonCritters::Online::Text.get(:restore_title_only),
+                 in_game.instance_variable_get(:@status)
+
+    DungeonCritters::Online::CloudSaveRuntime.stub(:remote_restore_enabled?, false) do
+      title = DungeonCritters::Online::CloudSaveScene.new(nil, 1, 'build', true)
+      assert_equal DungeonCritters::Online::Text.get(:restore_config_off),
+                   title.instance_variable_get(:@status)
+      title.send(:activate_selection)
+      assert_equal DungeonCritters::Online::Text.get(:restore_config_off),
+                   title.instance_variable_get(:@status)
+    end
+
+    DungeonCritters::Online::CloudSaveRuntime.stub(:remote_restore_enabled?, true) do
+      title = DungeonCritters::Online::CloudSaveScene.new(nil, 1, 'build', true)
+      assert_equal '', title.instance_variable_get(:@status)
+    end
+  end
+
+  def test_title_history_can_select_another_local_slot
+    requested = []
+    client = Object.new
+    client.define_singleton_method(:request_async) do |**arguments|
+      requested << arguments.fetch(:path)
+      Object.new
+    end
+    scene = DungeonCritters::Online::CloudSaveScene.new(client, 1, 'build', true)
+    Input.online_title_test_key = :RIGHT
+    DungeonCritters::Online::TextInputControls.stub(:shift_pressed?, true) do
+      DungeonCritters::Online::CloudSaveRuntime.stub(:maximum_restore_slot, 3) { scene.update_inputs }
+    end
+    assert_equal 2, scene.instance_variable_get(:@slot)
+    assert_match(%r{/saves/2/}, requested.fetch(0))
+  ensure
+    Input.online_title_test_key = nil
+  end
+
+  def test_restore_confirmation_shows_each_risk_and_backup_notice_on_separate_rows
+    scene = DungeonCritters::Online::CloudSaveScene.new(nil, 2, 'build', true)
+    screen = scene.instance_variable_get(:@screen)
+    screen.define_singleton_method(:start_load) { true }
+    scene.send(:create_graphics)
+    screen.instance_variable_set(:@state, :downloaded)
+    screen.instance_variable_set(:@downloaded_version, { 'synthetic' => true })
+    scene.update_graphics
+    assert_equal DungeonCritters::Online::Text.get(:restore_replace_slot, slot: 2),
+                 scene.instance_variable_get(:@slot_status_text).text
+    rows = scene.instance_variable_get(:@row_texts).map { |texts| texts[0].text }
+    assert_equal %i[restore_backup_notice restore_marshal_notice restore_code_notice restore_trusted_notice].map { |key| DungeonCritters::Online::Text.get(key) }, rows
+  end
+
+  def test_history_reports_a_corrupted_pending_store_instead_of_crashing
+    scene = DungeonCritters::Online::CloudSaveScene.new(nil, 1, 'build', true)
+    scene.instance_variable_get(:@screen).define_singleton_method(:start_load) { true }
+    scene.send(:create_graphics)
+    broken = ->(_slot) { raise DungeonCritters::Online::CloudSaveClient::ContractError, 'corrupt pending store' }
+    DungeonCritters::Online::CloudSaveRuntime.stub(:slot_status, broken) do
+      2.times { scene.update_graphics }
+    end
+    assert_match(/corrupt\s+pending store/, scene.instance_variable_get(:@status_text).text)
+  end
+
+  def test_cloud_history_translates_version_status_and_root
+    old_language = ENV['TEST_GAME_LANGUAGE']
+    ENV['TEST_GAME_LANGUAGE'] = 'es'
+    scene = DungeonCritters::Online::CloudSaveScene.new(nil, 1, 'build')
+    version = { 'status' => 'accepted', 'parent_version_id' => nil, 'accepted_at' => '2026-01-02T00:00:00Z' }
+    assert_includes scene.send(:version_text, version, 0), 'Aceptada 2026-01-02 praíz'
+    ENV['TEST_GAME_LANGUAGE'] = 'en'
+    version['status'] = 'conflict'
+    version['parent_version_id'] = '1234567890'
+    assert_includes scene.send(:version_text, version, 0), 'Conflict 2026-01-02 p12345678'
+  ensure
+    ENV['TEST_GAME_LANGUAGE'] = old_language
+  end
+
+  def test_conflict_comparison_shows_both_branches_and_requires_explicit_local_action
+    old_language = ENV['TEST_GAME_LANGUAGE']
+    ENV['TEST_GAME_LANGUAGE'] = 'en'
+    scene = DungeonCritters::Online::CloudSaveScene.new(nil, 1, 'build')
+    scene.instance_variable_get(:@screen).define_singleton_method(:start_load) { true }
+    scene.send(:create_graphics)
+    version = {
+      'version_id' => 'remote-head', 'status' => 'accepted', 'parent_version_id' => 'parent123',
+      'accepted_at' => '2026-12-01T00:00:00Z',
+      'medals' => 2, 'species_caught' => 3, 'play_time_seconds' => 4, 'game_version' => '1', 'psdk_version' => '3',
+      'compatibility_id' => 'build'
+    }
+    comparison = Struct.new(:state, :local_version, :remote_version, :error) do
+      def update; end
+      def cancel; end
+    end.new(:ready, version.merge('status' => 'conflict'), version, nil)
+    scene.instance_variable_set(:@comparison, comparison)
+    scene.instance_variable_set(:@comparison_local, { 'upload_id' => 'selected-local' })
+    scene.update_graphics
+    local = scene.instance_variable_get(:@comparison_local_texts).map(&:text)
+    remote = scene.instance_variable_get(:@comparison_remote_texts).map(&:text)
+    assert_includes local.first, 'Conflict 2026-12-01 pparent12'
+    assert_includes remote.first, 'Accepted 2026-12-01 pparent12'
+    assert_includes remote[1], 'Med 2'
+    assert_includes scene.instance_variable_get(:@comparison_title).text, 'unverified'
+    assert_equal 'Enter/A: use local | Esc/B: back', scene.instance_variable_get(:@comparison_controls).text
+
+    calls = []
+    resolver = ->(slot, upload_id:, expected_head_known:, expected_head_id:) {
+      calls << [slot, upload_id, expected_head_known, expected_head_id]
+      true
+    }
+    DungeonCritters::Online::CloudSaveRuntime.stub(:resolve_local_conflict, resolver) do
+      DungeonCritters::Online::CloudSaveRuntime.stub(:status, 'pending') do
+        assert_empty calls
+        Input.online_title_test_key = :A
+        scene.update_inputs
+      end
+    end
+    assert_equal [[1, 'selected-local', true, 'remote-head']], calls
+  ensure
+    ENV['TEST_GAME_LANGUAGE'] = old_language
+    Input.online_title_test_key = nil
+  end
+
+  def test_conflict_comparison_opens_with_accept_and_can_be_cancelled
+    old_language = ENV['TEST_GAME_LANGUAGE']
+    ENV['TEST_GAME_LANGUAGE'] = 'es'
+    Dir.mktmpdir do |directory|
+      version = {
+        'version_id' => 'head', 'parent_version_id' => nil, 'status' => 'accepted',
+        'payload_sha256' => 'a' * 64, 'payload_size' => 8, 'game_version' => '1',
+        'psdk_version' => '3', 'compatibility_id' => 'build', 'medals' => 2,
+        'species_caught' => 3, 'play_time_seconds' => 4, 'accepted_at' => '2026-12-01T00:00:00Z'
+      }
+      branch = version.merge('version_id' => 'branch', 'status' => 'conflict',
+                             'payload_sha256' => Digest::SHA256.hexdigest('synthetic'))
+      response = Struct.new(:status, :body)
+      operation = Struct.new(:response) do
+        def poll
+          value = response
+          self.response = nil
+          value
+        end
+      end
+      responses = [
+        response.new(200, JSON.generate('items' => [], 'next_cursor' => nil)),
+        response.new(200, JSON.generate('items' => [{ 'slot' => 1, 'current_version_id' => 'head' }])),
+        response.new(200, JSON.generate('items' => [branch, version], 'next_cursor' => nil))
+      ]
+      paths = []
+      client = Object.new
+      client.define_singleton_method(:request_async) do |method:, path:|
+        paths << path
+        operation.new(responses.shift)
+      end
+      store = DungeonCritters::Online::PendingSnapshotStore.new(path: File.join(directory, 'pending.json'))
+      store.enqueue(1, {
+        'upload_id' => 'local-upload', 'conflict' => true, 'conflict_version_id' => 'branch',
+        'parent_version_id' => nil, 'score' => { 'medals' => 2, 'species_caught' => 3, 'play_time_seconds' => 4 },
+        'game_version' => '1', 'psdk_version' => '3', 'compatibility_id' => 'build',
+        'payload_base64' => Base64.strict_encode64('synthetic'), 'payload_sha256' => Digest::SHA256.hexdigest('synthetic')
+      })
+      DungeonCritters::Online::CloudSaveRuntime.configure(
+        client: client, store: store, score_provider: -> { {} }, game_version: '1',
+        psdk_version: '3', compatibility_id: 'build', remote_restore_enabled: false
+      )
+      scene = DungeonCritters::Online::CloudSaveScene.new(client, 1, 'build')
+      scene.send(:create_graphics)
+      Input.online_title_test_key = :A
+      scene.update_inputs
+      Input.online_title_test_key = nil
+      2.times { scene.update_graphics }
+      assert_equal :ready, scene.instance_variable_get(:@comparison).state
+      assert_includes scene.instance_variable_get(:@comparison_local_texts).first.text, 'Conflicto'
+      assert_includes scene.instance_variable_get(:@comparison_remote_texts).first.text, 'Aceptada'
+      Input.online_title_test_key = :B
+      scene.update_inputs
+      assert_nil scene.instance_variable_get(:@comparison)
+      assert_equal true, store.entries.first.last.fetch('conflict')
+      assert paths.none? { |path| path.include?('/versions/branch') || path.include?('/versions/head') }
+    end
+  ensure
+    ENV['TEST_GAME_LANGUAGE'] = old_language
+    Input.online_title_test_key = nil
+    DungeonCritters::Online::CloudSaveRuntime.reset_configuration
   end
 
   def test_profile_scene_opens_and_closes_without_virtual_keyboard_api
@@ -355,7 +711,8 @@ class OnlineTitleMenuTest < Minitest::Test
 
       scene.send(:activate_selection)
 
-      assert_match(/desactivada/, scene.instance_variable_get(:@status))
+      assert_equal DungeonCritters::Online::Text.get(:restore_title_only),
+                   scene.instance_variable_get(:@status)
       assert_equal :idle, scene.instance_variable_get(:@screen).state
     end
   ensure

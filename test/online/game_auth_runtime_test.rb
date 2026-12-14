@@ -17,6 +17,10 @@ DungeonCritters::Online::GameAuthRuntime.install_scene_map_hook
 class GameAuthRuntimeTest < Minitest::Test
   RESPONSE_HEADERS = { 'Content-Type' => 'application/json' }.freeze
 
+  def teardown
+    DungeonCritters::Online::GameAuthRuntime.clear_configuration
+  end
+
   def test_scene_map_update_pumps_game_auth_callbacks_without_waiting
     transport = DungeonCritters::Online::ControlledTransport.new
     auth = DungeonCritters::Online::GameAuth.new(transport: transport)

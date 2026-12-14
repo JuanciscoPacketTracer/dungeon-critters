@@ -16,6 +16,262 @@ class AuthClientTest < Minitest::Test
     )
   end
 
+  def test_verification_state_follows_login_and_refresh_and_rejects_invalid_values
+    unverified = JSON.parse(session_json(access: 'a1', refresh: 'r1')).merge('email_verified' => false)
+    @transport.enqueue_response(status: 200, headers: {}, body: JSON.generate(unverified))
+    assert @client.login(email: 'a', password: 'b').wait(2).success?
+    refute @client.email_verified?
+    @transport.enqueue_response(status: 200, headers: {}, body: session_json(access: 'a2', refresh: 'r2'))
+    assert @client.refresh.wait(2).success?
+    assert @client.email_verified?
+
+    invalid = JSON.parse(session_json(access: 'a3', refresh: 'r3')).merge('email_verified' => 'true')
+    @transport.enqueue_response(status: 200, headers: {}, body: JSON.generate(invalid))
+    result = @client.refresh.wait(2)
+    assert_instance_of DungeonCritters::Online::AuthClient::ContractError, result.error
+    assert_equal({ 'Authorization' => 'Bearer a2' }, @client.authorization_headers)
+  end
+
+  def test_legacy_verified_only_session_is_accepted_with_a_warning
+    legacy = JSON.parse(session_json(access: 'a', refresh: 'r'))
+    legacy.delete('email_verified')
+    @transport.enqueue_response(status: 200, headers: {}, body: JSON.generate(legacy))
+    _out, error = capture_io { assert @client.login(email: 'a', password: 'b').wait(2).success? }
+    assert_match(/legacy verified-only/, error)
+    assert @client.email_verified?
+  end
+
+  def test_persistent_session_restores_rotates_and_is_cleared_on_logout
+    store = MemorySessionStore.new
+    client = DungeonCritters::Online::AuthClient.new(@transport, session_store: store)
+    @transport.enqueue_response(status: 200, headers: {}, body: session_json(access: 'a1', refresh: 'r1'))
+    assert client.login(email: 'a', password: 'b').wait(2).success?
+    assert_equal 'r1', store.token
+
+    restarted = DungeonCritters::Online::AuthClient.new(@transport, session_store: store)
+    @transport.enqueue_response(status: 503, headers: {}, body: '{}')
+    assert restarted.restore.wait(2).failed?
+    assert_equal 'r1', store.token
+
+    @transport.enqueue_response(status: 200, headers: {}, body: session_json(access: 'a2', refresh: 'r2'))
+    assert restarted.restore.wait(2).success?
+    assert_equal 'r2', store.token
+    assert_equal({ 'Authorization' => 'Bearer a2' }, restarted.authorization_headers)
+    @transport.enqueue_response(status: 200, headers: {}, body: '{"revoked":true}')
+    assert restarted.logout.wait(2).success?
+    assert_nil store.token
+  end
+
+  def test_recovery_installs_session_using_protected_store
+    store = MemorySessionStore.new
+    client = DungeonCritters::Online::AuthClient.new(@transport, session_store: store)
+    @transport.enqueue_response(status: 200, headers: {}, body: session_json(access: 'recovered-a', refresh: 'recovered-r'))
+    assert client.recover(token: 'synthetic-code').wait(2).success?
+    assert_equal 'recovered-r', store.token
+    assert_equal '/v1/sessions/recovery', @transport.requests.last.fetch(:path)
+  end
+
+  def test_cancelled_recovery_revokes_new_session_instead_of_installing_it
+    store = MemorySessionStore.new
+    transport = DelayedTransport.new(blocked_path: '/v1/sessions/recovery')
+    client = DungeonCritters::Online::AuthClient.new(transport, session_store: store)
+    transport.enqueue(path: '/v1/sessions/recovery', status: 200,
+                      body: session_json(access: 'recovered-a', refresh: 'recovered-r'))
+    transport.enqueue(path: '/v1/sessions/current', status: 200, body: '{"revoked":true}')
+    operation = client.recover(token: 'synthetic-code')
+    transport.started.pop
+    client.cancel_pending_operations
+    transport.release
+    assert operation.wait(2).cancelled?
+    refute client.authenticated?
+    assert_nil store.token
+    assert_equal 'recovered-r', JSON.parse(transport.requests.last.fetch(:body)).fetch('refresh_token')
+  end
+
+  def test_invalid_persistent_session_is_cleared
+    store = MemorySessionStore.new('expired')
+    client = DungeonCritters::Online::AuthClient.new(@transport, session_store: store)
+    @transport.enqueue_response(status: 401, headers: {}, body: '{}')
+    result = client.restore.wait(2)
+    assert_instance_of DungeonCritters::Online::AuthClient::SessionInvalidError, result.error
+    assert_nil store.token
+    refute client.authenticated?
+  end
+
+  def test_game_auth_restores_persistent_session_on_startup
+    store = MemorySessionStore.new('old')
+    transport = DelayedTransport.new(blocked_path: '/v1/sessions/refresh')
+    transport.enqueue(path: '/v1/sessions/refresh', status: 200, body: session_json(access: 'restored', refresh: 'rotated'))
+    auth = DungeonCritters::Online::GameAuth.new(transport: transport, session_store: store)
+    transport.started.pop
+    refute auth.authenticated?
+    transport.release
+    Timeout.timeout(2) { sleep(0.001) until auth.authenticated? }
+    assert_equal 'rotated', store.token
+    assert_equal({ 'Authorization' => 'Bearer restored' }, auth.authorization_headers)
+  end
+
+  def test_game_auth_retries_persistent_session_after_transient_startup_failure
+    store = MemorySessionStore.new('old')
+    transport = DungeonCritters::Online::ControlledTransport.new
+    transport.enqueue_response(status: 503, headers: {}, body: '{}')
+    transport.enqueue_response(status: 200, headers: {}, body: session_json(access: 'restored', refresh: 'rotated'))
+    now = Time.utc(2026, 1, 1)
+    auth = DungeonCritters::Online::GameAuth.new(
+      transport: transport, session_store: store, clock: -> { now }, refresh_backoff: [1]
+    )
+    Timeout.timeout(2) { sleep(0.001) until auth.requires_login? || auth.instance_variable_get(:@next_restore_at) }
+    refute auth.requires_login?
+    now += 1
+    Timeout.timeout(2) do
+      until auth.authenticated?
+        auth.update
+        sleep(0.001)
+      end
+    end
+    assert_equal 'rotated', store.token
+    assert_equal 2, transport.requests.length
+  end
+
+  def test_game_auth_retries_persistent_session_after_dns_failure
+    store = MemorySessionStore.new('old')
+    transport = DungeonCritters::Online::ControlledTransport.new
+    requests = 0
+    transport.define_singleton_method(:request) do |**arguments|
+      requests += 1
+      raise SocketError, 'temporary DNS failure' if requests == 1
+
+      super(**arguments)
+    end
+    transport.enqueue_response(status: 200, headers: {}, body: session_json(access: 'restored', refresh: 'rotated'))
+    now = Time.utc(2026, 1, 1)
+    auth = DungeonCritters::Online::GameAuth.new(
+      transport: transport, session_store: store, clock: -> { now }, refresh_backoff: [1]
+    )
+    Timeout.timeout(2) { sleep(0.001) until auth.requires_login? || auth.instance_variable_get(:@next_restore_at) }
+    refute auth.requires_login?
+    now += 1
+    Timeout.timeout(2) do
+      until auth.authenticated?
+        auth.update
+        sleep(0.001)
+      end
+    end
+    assert_equal 2, requests
+    assert_equal 'rotated', store.token
+  end
+
+  def test_invalid_persistent_session_does_not_retry
+    store = MemorySessionStore.new('expired')
+    transport = DungeonCritters::Online::ControlledTransport.new
+    transport.enqueue_response(status: 401, headers: {}, body: '{}')
+    now = Time.utc(2026, 1, 1)
+    auth = DungeonCritters::Online::GameAuth.new(
+      transport: transport, session_store: store, clock: -> { now }, refresh_backoff: [1]
+    )
+    Timeout.timeout(2) { sleep(0.001) until auth.requires_login? }
+    now += 60
+    auth.update
+    assert_nil store.token
+    assert_equal 1, transport.requests.length
+  end
+
+  def test_logout_cancels_a_scheduled_persistent_session_retry
+    store = MemorySessionStore.new('old')
+    transport = DungeonCritters::Online::ControlledTransport.new
+    transport.enqueue_response(status: 503, headers: {}, body: '{}')
+    now = Time.utc(2026, 1, 1)
+    auth = DungeonCritters::Online::GameAuth.new(
+      transport: transport, session_store: store, clock: -> { now }, refresh_backoff: [1]
+    )
+    Timeout.timeout(2) { sleep(0.001) until auth.instance_variable_get(:@next_restore_at) }
+    assert auth.logout.wait(2).success?
+    now += 60
+    auth.update
+    refute auth.authenticated?
+    assert_equal 1, transport.requests.length
+  end
+
+  def test_late_restore_does_not_replace_new_login
+    store = MemorySessionStore.new('old')
+    transport = DelayedTransport.new(blocked_path: '/v1/sessions/refresh')
+    client = DungeonCritters::Online::AuthClient.new(transport, session_store: store)
+    transport.enqueue(path: '/v1/sessions/refresh', status: 200, body: session_json(access: 'old-a', refresh: 'old-r'))
+    transport.enqueue(path: '/v1/sessions', status: 200, body: session_json(access: 'new-a', refresh: 'new-r'))
+    transport.enqueue(path: '/v1/sessions/current', status: 200, body: '{"revoked":true}')
+    restoring = client.restore
+    transport.started.pop
+    assert client.login(email: 'a', password: 'b').wait(2).success?
+    transport.release
+    assert restoring.wait(2).cancelled?
+    assert_equal 'new-r', store.token
+    assert_equal({ 'Authorization' => 'Bearer new-a' }, client.authorization_headers)
+  end
+
+  def test_late_unauthorized_refresh_does_not_invalidate_new_login
+    store = MemorySessionStore.new
+    transport = DelayedTransport.new(blocked_path: '/v1/sessions/refresh')
+    client = DungeonCritters::Online::AuthClient.new(transport, session_store: store)
+    transport.enqueue(path: '/v1/sessions', status: 200, body: session_json(access: 'old-a', refresh: 'old-r'))
+    assert client.login(email: 'a', password: 'b').wait(2).success?
+    transport.enqueue(path: '/v1/sessions/refresh', status: 401, body: '{}')
+    refreshing = client.refresh
+    transport.started.pop
+    transport.enqueue(path: '/v1/sessions', status: 200, body: session_json(access: 'new-a', refresh: 'new-r'))
+    assert client.login(email: 'a', password: 'b').wait(2).success?
+    transport.release
+    assert refreshing.wait(2).cancelled?
+    assert_equal 'new-r', store.token
+    assert_equal({ 'Authorization' => 'Bearer new-a' }, client.authorization_headers)
+  end
+
+  def test_failed_persistence_does_not_install_new_session
+    store = MemorySessionStore.new
+    def store.save(_token)
+      raise IOError, 'storage failed'
+    end
+    client = DungeonCritters::Online::AuthClient.new(@transport, session_store: store, backoff: [])
+    @transport.enqueue_response(status: 200, headers: {}, body: session_json(access: 'a', refresh: 'r'))
+    @transport.enqueue_response(status: 200, headers: {}, body: '{"revoked":true}')
+    assert client.login(email: 'a', password: 'b').wait(2).failed?
+    refute client.authenticated?
+    assert_equal '/v1/sessions/current', @transport.requests.last[:path]
+  end
+
+  def test_logout_reports_failure_when_the_protected_token_cannot_be_removed
+    store = MemorySessionStore.new
+    client = DungeonCritters::Online::AuthClient.new(@transport, session_store: store)
+    @transport.enqueue_response(status: 200, headers: {}, body: session_json(access: 'a', refresh: 'r'))
+    assert client.login(email: 'a', password: 'b').wait(2).success?
+    def store.clear
+      raise IOError, 'storage failed'
+    end
+    assert client.logout.wait(2).failed?
+    assert client.authenticated?
+    assert_equal 'r', store.token
+    assert_equal 1, @transport.requests.length
+  end
+
+  class MemorySessionStore
+    attr_reader :token
+
+    def initialize(token = nil)
+      @token = token
+    end
+
+    def load
+      @token
+    end
+
+    def save(token)
+      @token = token
+    end
+
+    def clear
+      @token = nil
+    end
+  end
+
   def test_login_runs_in_background_and_keeps_tokens_in_memory
     @transport.enqueue_response(
       status: 200,
@@ -268,7 +524,8 @@ class AuthClientTest < Minitest::Test
         'refresh_token' => 'refresh-2',
         'expires_at' => 'later',
         'access_expires_at' => 'later',
-        'refresh_expires_at' => 'much-later'
+        'refresh_expires_at' => 'much-later',
+        'email_verified' => true
       )
     )
 

@@ -25,7 +25,7 @@ module DungeonCritters
       end
 
       Session = Struct.new(
-        :access_token, :refresh_token, :expires_at, :access_expires_at, :refresh_expires_at,
+        :access_token, :refresh_token, :expires_at, :access_expires_at, :refresh_expires_at, :email_verified,
         keyword_init: true
       )
       Cancellation = Struct.new(:error, keyword_init: true)
@@ -95,6 +95,7 @@ module DungeonCritters
 
       def initialize(transport, backoff: DEFAULT_REVOCATION_BACKOFF,
                      sleeper: ->(seconds) { sleep(seconds) },
+                     session_store: nil,
                      callback_error_handler: DEFAULT_CALLBACK_ERROR_HANDLER)
         @transport = transport
         @state_mutex = Mutex.new
@@ -102,6 +103,7 @@ module DungeonCritters
         @backoff = backoff.first(2).map { |seconds| [seconds.to_f, 0.0].max }.freeze
         @sleeper = sleeper
         @session = nil
+        @session_store = session_store
         @generation = 0
         @pending_revocations = []
         @retrying = false
@@ -136,11 +138,43 @@ module DungeonCritters
         end
       end
 
+      def resend_verification(email:, password:, &callback)
+        run(callback) do
+          generation = current_generation
+          response = request(
+            method: :post, path: '/v1/accounts/resend-verification',
+            body: { 'email' => email, 'password' => password }
+          )
+          raise ContractError, 'invalid verification resend response' unless response.is_a?(Hash) && response['sent'] == true
+
+          current_generation == generation ? { 'sent' => true } : Cancellation.new(error: nil)
+        end
+      end
+
+      def request_recovery(email:, &callback)
+        generation = current_generation
+        run(callback) do
+          response = request(method: :post, path: '/v1/accounts/recovery', body: { 'email' => email })
+          raise ContractError, 'invalid recovery request response' unless response.is_a?(Hash) && response['accepted'] == true
+
+          current_generation == generation ? { 'accepted' => true } : Cancellation.new(error: nil)
+        end
+      end
+
+      def recover(token:, &callback)
+        generation = current_generation
+        run(callback) do
+          response = request(method: :post, path: '/v1/sessions/recovery', body: { 'token' => token })
+          install_session_or_cancel(response, generation: generation)
+        end
+      end
+
       def refresh(&callback)
         run(callback) do
           generation, refresh_token = @state_mutex.synchronize do
             [@generation, @session&.refresh_token]
           end
+
           raise ApiError.new(status: 401, body: 'missing session') unless refresh_token
 
           begin
@@ -152,9 +186,46 @@ module DungeonCritters
             install_session_or_cancel(response, generation: generation)
           rescue ApiError => error
             if error.status == 401
-              clear_session(generation: generation)
+              next Cancellation.new(error: nil) unless clear_session(generation: generation)
+
               raise SessionInvalidError.new
             end
+            next Cancellation.new(error: nil) unless current_generation == generation
+
+            raise
+          rescue IOError, SystemCallError, SocketError, Timeout::Error
+            next Cancellation.new(error: nil) unless current_generation == generation
+
+            raise
+          end
+        end
+      end
+
+      def restore(&callback)
+        generation = current_generation
+        run(callback) do
+          token = @state_mutex.synchronize do
+            next nil unless @generation == generation
+
+            @session_store&.load
+          end
+          next nil unless token
+
+          begin
+            response = request(method: :post, path: '/v1/sessions/refresh', body: { 'refresh_token' => token })
+            install_session_or_cancel(response, generation: generation)
+          rescue ApiError => error
+            next Cancellation.new(error: nil) unless current_generation == generation
+
+            if error.status == 401
+              next Cancellation.new(error: nil) unless clear_session(generation: generation)
+
+              raise SessionInvalidError.new
+            end
+            raise
+          rescue IOError, SystemCallError, SocketError, Timeout::Error
+            next Cancellation.new(error: nil) unless current_generation == generation
+
             raise
           end
         end
@@ -169,6 +240,7 @@ module DungeonCritters
         run(callback) do
           refresh_token = @state_mutex.synchronize do
             token = @session&.refresh_token
+            @session_store&.clear
             @generation += 1
             @session = nil
             token
@@ -207,6 +279,10 @@ module DungeonCritters
 
       def authenticated?
         @state_mutex.synchronize { !@session.nil? }
+      end
+
+      def email_verified?
+        @state_mutex.synchronize { @session&.email_verified == true }
       end
 
       def authorization_headers
@@ -298,19 +374,33 @@ module DungeonCritters
           raise ContractError, 'session response must be an object'
         end
 
+        verified = attributes.fetch('email_verified') do
+          warn('DungeonCritters server did not report email verification; assuming a legacy verified-only session')
+          true
+        end
+        raise ContractError, 'email_verified must be a boolean' unless verified == true || verified == false
+
         session = Session.new(
           access_token: required_token(attributes, 'access_token'),
           refresh_token: required_token(attributes, 'refresh_token'),
           expires_at: attributes['expires_at'],
           access_expires_at: attributes['access_expires_at'] || attributes['expires_at'],
-          refresh_expires_at: attributes['refresh_expires_at']
+          refresh_expires_at: attributes['refresh_expires_at'],
+          email_verified: verified
         ).freeze
-        accepted = @state_mutex.synchronize do
-          next false unless @generation == generation
+        begin
+          accepted = @state_mutex.synchronize do
+            next false unless @generation == generation
 
-          @session = session
-          @generation += 1
-          true
+            @session_store&.save(session.refresh_token)
+            @session = session
+            @generation += 1
+            true
+          end
+        rescue SystemCallError, IOError
+          outcome = revoke_remote(session.refresh_token, idempotent_unauthorized: true)
+          enqueue_pending_revocation(session.refresh_token) if outcome.status == :failed && outcome.retryable
+          raise
         end
         return session if accepted
 
@@ -328,10 +418,15 @@ module DungeonCritters
 
       def clear_session(generation:)
         @state_mutex.synchronize do
-          return unless @generation == generation
+          return false unless @generation == generation
 
-          @session = nil
-          @generation += 1
+          begin
+            @session_store&.clear
+          ensure
+            @session = nil
+            @generation += 1
+          end
+          true
         end
       end
 
@@ -425,6 +520,7 @@ module DungeonCritters
 
     class GameAuth
       DEFAULT_REFRESH_BACKOFF = [1, 2, 4].freeze
+      SESSION_RETRY_INTERVAL = 30
 
       Result = Struct.new(:status, :value, :error, keyword_init: true) do
         def success?
@@ -457,12 +553,14 @@ module DungeonCritters
                      sleeper: ->(seconds) { sleep(seconds) },
                      clock: -> { Time.now.utc }, refresh_lead: 60,
                      refresh_backoff: DEFAULT_REFRESH_BACKOFF,
+                     session_store: nil, persistence_error: nil,
                      callback_error_handler: AuthClient::DEFAULT_CALLBACK_ERROR_HANDLER)
         transport ||= NetHttpTransport.new(base_url: base_url, ca_file: ca_file)
         @client = AuthClient.new(
           transport,
           backoff: backoff,
           sleeper: sleeper,
+          session_store: session_store,
           callback_error_handler: callback_error_handler
         )
         @callback_queue = Queue.new
@@ -472,13 +570,19 @@ module DungeonCritters
         @next_refresh_at = nil
         @refresh_operation = nil
         @refresh_retry_index = 0
+        @next_restore_at = nil
+        @restore_operation = nil
+        @restore_retry_index = 0
         @requires_login = false
         @status_message = nil
+        @persistence_error = persistence_error
         @schedule_mutex = Mutex.new
         @callback_error_handler = callback_error_handler
+        restore if session_store
       end
 
       def login(email:, password:, &callback)
+        cancel_pending_operations
         operation(:login, callback) do |completion|
           @client.login(email: email, password: password, &completion)
         end
@@ -490,11 +594,29 @@ module DungeonCritters
         end
       end
 
+      def resend_verification(email:, password:, &callback)
+        operation(:resend_verification, callback) do |completion|
+          @client.resend_verification(email: email, password: password, &completion)
+        end
+      end
+
+      def request_recovery(email:, &callback)
+        operation(:request_recovery, callback) do |completion|
+          @client.request_recovery(email: email, &completion)
+        end
+      end
+
+      def recover(token:, &callback)
+        cancel_pending_operations
+        operation(:recover, callback) { |completion| @client.recover(token: token, &completion) }
+      end
+
       def refresh(&callback)
         operation(:refresh, callback) { |completion| @client.refresh(&completion) }
       end
 
       def logout(&callback)
+        cancel_pending_operations
         operation(:logout, callback) { |completion| @client.logout(&completion) }
       end
 
@@ -509,11 +631,14 @@ module DungeonCritters
         @schedule_mutex.synchronize do
           @next_refresh_at = nil
           @refresh_operation = nil
+          @next_restore_at = nil
+          @restore_operation = nil
         end
         nil
       end
 
       def update
+        start_automatic_restore
         start_automatic_refresh
         until @callback_queue.empty?
           callback, result = @callback_queue.pop(true)
@@ -526,12 +651,17 @@ module DungeonCritters
         @client.authenticated?
       end
 
+      def email_verified?
+        @client.email_verified?
+      end
+
       def requires_login?
         @schedule_mutex.synchronize { @requires_login }
       end
 
       def status_message
-        @schedule_mutex.synchronize { @status_message }
+        message = @schedule_mutex.synchronize { @status_message || @persistence_error }
+        message.is_a?(Symbol) ? Text.get(message) : message
       end
 
       def authorization_headers
@@ -539,6 +669,10 @@ module DungeonCritters
       end
 
       private
+
+      def restore(&callback)
+        operation(:restore, callback) { |completion| @client.restore(&completion) }
+      end
 
       def deliver_callback(callback, result)
         return unless callback
@@ -563,8 +697,24 @@ module DungeonCritters
       end
 
       def handle_completion(kind, result)
-        if result.success? && %i[login refresh].include?(kind)
+        if result.success? && (%i[login recover refresh].include?(kind) || (kind == :restore && result.value))
           schedule_refresh(result)
+        elsif kind == :restore && result.failed?
+          @schedule_mutex.synchronize do
+            unless @client.authenticated?
+              if refresh_failure_code(result.error) == :transient_error
+                delay = @refresh_backoff[@restore_retry_index] || SESSION_RETRY_INTERVAL
+                @restore_retry_index += 1
+                @next_restore_at = @clock.call + delay
+                @requires_login = false
+                @status_message = :auth_retrying
+              else
+                @next_restore_at = nil
+                @requires_login = true
+                @status_message = :auth_restore_failed
+              end
+            end
+          end
         elsif kind == :refresh
           handle_refresh_failure(result)
         end
@@ -578,7 +728,8 @@ module DungeonCritters
       end
 
       def public_value(kind, value)
-        return { 'authenticated' => true } if %i[login refresh].include?(kind)
+        return { 'authenticated' => !value.nil? } if kind == :restore
+        return { 'authenticated' => true } if %i[login recover refresh].include?(kind)
 
         value
       end
@@ -605,7 +756,7 @@ module DungeonCritters
       end
 
       def transient_error?(error)
-        error.is_a?(IOError) || error.is_a?(SystemCallError) || error.is_a?(Timeout::Error)
+        error.is_a?(IOError) || error.is_a?(SystemCallError) || error.is_a?(SocketError) || error.is_a?(Timeout::Error)
       end
 
       def schedule_refresh(result)
@@ -614,6 +765,8 @@ module DungeonCritters
         @schedule_mutex.synchronize do
           @next_refresh_at = refresh_at
           @refresh_retry_index = 0
+          @next_restore_at = nil
+          @restore_retry_index = 0
           @requires_login = false
           @status_message = nil
         end
@@ -625,24 +778,22 @@ module DungeonCritters
         return unless result.failed?
 
         @schedule_mutex.synchronize do
+          return if result.error.is_a?(AuthClient::SessionInvalidError) && @client.authenticated?
+
           case refresh_failure_code(result.error)
           when :session_invalid
             @next_refresh_at = nil
             @refresh_retry_index = 0
             @requires_login = true
-            @status_message = 'La sesión ya no es válida. Inicia sesión de nuevo.'
+            @status_message = :auth_invalid
           when :transient_error
-            if @refresh_retry_index < @refresh_backoff.length
-              @next_refresh_at = @clock.call + @refresh_backoff[@refresh_retry_index]
-              @refresh_retry_index += 1
-              @status_message = 'No se pudo renovar la sesión. Reintentando...'
-            else
-              @next_refresh_at = nil
-              @status_message = 'No se pudo renovar la sesión. Se detuvieron los reintentos.'
-            end
+            delay = @refresh_backoff[@refresh_retry_index] || SESSION_RETRY_INTERVAL
+            @next_refresh_at = @clock.call + delay
+            @refresh_retry_index += 1
+            @status_message = :auth_retrying
           else
             @next_refresh_at = nil
-            @status_message = 'No se pudo renovar la sesión. Se detuvieron los reintentos.'
+            @status_message = :auth_retry_stopped
           end
         end
 
@@ -666,6 +817,7 @@ module DungeonCritters
           else
             false
           end
+
         end
         return unless due
 
@@ -681,6 +833,33 @@ module DungeonCritters
           @refresh_operation = operation if @refresh_operation.equal?(sentinel) && !holder[:completed]
         end
       end
+
+      def start_automatic_restore
+        sentinel = Object.new
+        holder = { operation: sentinel, completed: false }
+        due = @schedule_mutex.synchronize do
+          if @next_restore_at && @clock.call >= @next_restore_at && @restore_operation.nil?
+            @next_restore_at = nil
+            @restore_operation = sentinel
+            true
+          else
+            false
+          end
+        end
+        return unless due
+
+        operation = restore do
+          @schedule_mutex.synchronize do
+            holder[:completed] = true
+            @restore_operation = nil if @restore_operation.equal?(sentinel) ||
+                                        @restore_operation.equal?(holder[:operation])
+          end
+        end
+        @schedule_mutex.synchronize do
+          holder[:operation] = operation
+          @restore_operation = operation if @restore_operation.equal?(sentinel) && !holder[:completed]
+        end
+      end
     end
 
     module GameAuthRuntime
@@ -688,8 +867,12 @@ module DungeonCritters
 
       module_function
 
-      def configure(auth = nil, transport: nil, base_url: nil, ca_file: nil)
-        replacement = auth || GameAuth.new(transport: transport, base_url: base_url, ca_file: ca_file)
+      def configure(auth = nil, transport: nil, base_url: nil, ca_file: nil,
+                    session_store: nil, persistence_error: nil)
+        replacement = auth || GameAuth.new(
+          transport: transport, base_url: base_url, ca_file: ca_file,
+          session_store: session_store, persistence_error: persistence_error
+        )
         previous = runtime_mutex.synchronize do
           old_auth = @auth
           @auth = replacement
@@ -720,7 +903,7 @@ module DungeonCritters
       end
 
       def configuration_message
-        'La autenticación online no está configurada.'
+        Text.get(:auth_unconfigured)
       end
 
       def configure_from_environment
@@ -731,7 +914,24 @@ module DungeonCritters
           return false
         end
 
-        configure(base_url: base_url, ca_file: ca_file)
+        unless defined?(ProtectedSessionStore)
+          warn('DungeonCritters protected session store is unavailable')
+          return configure(
+            base_url: base_url, ca_file: ca_file,
+            persistence_error: :auth_no_persistence
+          )
+        end
+
+        begin
+          store = ProtectedSessionStore.new(base_url: base_url)
+          configure(base_url: base_url, ca_file: ca_file, session_store: store)
+        rescue ProtectedSessionStore::Unavailable, ArgumentError, SystemCallError => error
+          warn("DungeonCritters protected session unavailable: #{error.class}")
+          configure(
+            base_url: base_url, ca_file: ca_file,
+            persistence_error: :auth_no_persistence
+          )
+        end
       end
 
       def configured?
@@ -744,6 +944,18 @@ module DungeonCritters
 
       def register(email:, password:, &callback)
         auth!.register(email: email, password: password, &callback)
+      end
+
+      def resend_verification(email:, password:, &callback)
+        auth!.resend_verification(email: email, password: password, &callback)
+      end
+
+      def request_recovery(email:, &callback)
+        auth!.request_recovery(email: email, &callback)
+      end
+
+      def recover(token:, &callback)
+        auth!.recover(token: token, &callback)
       end
 
       def refresh(&callback)
@@ -766,6 +978,10 @@ module DungeonCritters
         auth!.authenticated?
       end
 
+      def email_verified?
+        auth!.email_verified?
+      end
+
       def update
         auth = runtime_mutex.synchronize { @auth }
         auth&.update
@@ -784,10 +1000,10 @@ module DungeonCritters
       end
 
       def install_scene_map_hook
-        return unless defined?(Scene_Map)
-        return if Scene_Map < SceneMapAuthHook
+        return unless defined?(::Scene_Map)
+        return if ::Scene_Map < SceneMapAuthHook
 
-        Scene_Map.prepend(SceneMapAuthHook)
+        ::Scene_Map.prepend(SceneMapAuthHook)
       end
 
       def auth!

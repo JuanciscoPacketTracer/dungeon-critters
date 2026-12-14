@@ -2,7 +2,7 @@
 
 module DungeonCritters
   module LocalSave
-    Snapshot = Struct.new(:filename, :data, keyword_init: true)
+    Snapshot = Struct.new(:filename, :data, :party, keyword_init: true)
     WriteResult = Struct.new(:success?, :error, keyword_init: true)
 
     class << self
@@ -22,10 +22,40 @@ module DungeonCritters
         WriteResult.new(success?: false, error: error)
       end
 
-      def record_confirmed_snapshot(filename, save_data)
-        @confirmed_snapshot = Snapshot.new(filename: filename.dup.freeze, data: save_data.dup.freeze).freeze
+      def record_confirmed_snapshot(filename, save_data, party: nil)
+        party = party_metadata if party.nil?
+        @confirmed_snapshot = Snapshot.new(
+          filename: filename.dup.freeze,
+          data: save_data.dup.freeze,
+          party: party.map { |member| member.dup.freeze }.freeze
+        ).freeze
         DungeonCritters::Online::CloudSaveRuntime.enqueue_confirmed_snapshot(@confirmed_snapshot) if
           defined?(DungeonCritters::Online::CloudSaveRuntime)
+      end
+
+      # Public party metadata needed to render the leaderboard icons.
+      # Only presentation fields are exposed; levels, stats, moves, items and
+      # nicknames intentionally stay local.
+      def party_metadata
+        actors = if defined?($actors) && $actors
+                   $actors
+                 elsif defined?(PFM) && PFM.respond_to?(:game_state)
+                   PFM.game_state&.actors
+                 end
+        Array(actors).compact.first(6).filter_map do |pokemon|
+          id = pokemon.respond_to?(:id) ? pokemon.id : nil
+          next unless id.is_a?(Integer) && id.positive?
+
+          {
+            'species_id' => id,
+            'form' => pokemon.respond_to?(:form) ? pokemon.form.to_i : 0,
+            'female' => pokemon.respond_to?(:female?) ? !!pokemon.female? : false,
+            'shiny' => pokemon.respond_to?(:shiny?) ? !!pokemon.shiny? : false,
+            'egg' => pokemon.respond_to?(:egg?) ? !!pokemon.egg? : false
+          }
+        end
+      rescue StandardError
+        []
       end
 
       def next_confirmed_snapshot

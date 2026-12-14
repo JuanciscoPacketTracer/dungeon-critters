@@ -1,9 +1,24 @@
 # frozen_string_literal: true
 
 require_relative '../test_helper'
+require_relative '../support/online_ui_stub'
 require_relative '../support/controlled_async_transport'
 
 module UI
+  unless const_defined?(:Window, false)
+    class Window
+      Text = Struct.new(:text)
+      attr_accessor :visible
+
+      def initialize(*)
+      end
+
+      def add_text(*arguments)
+        Text.new(arguments[4])
+      end
+    end
+  end
+
   unless const_defined?(:SpriteStack, false)
     class SpriteStack
       Text = Struct.new(:text, :visible) do
@@ -110,6 +125,17 @@ class LeaderboardMenuTest < Minitest::Test
     assert_empty scene.screen.rows
   end
 
+  def test_ranking_details_use_selected_language
+    old_language = ENV['TEST_GAME_LANGUAGE']
+    ENV['TEST_GAME_LANGUAGE'] = 'en'
+    scene = DungeonCritters::Online::LeaderboardScene.new(DungeonCritters::Online::ControlledAsyncTransport.new)
+    details = scene.send(:row_details, medals: 2, species_caught: 4, play_time: '01:02:03')
+    assert_equal 'Med 2 Sp 4 01:02:03', details
+    assert_equal 'No results yet.', scene.send(:status_text)
+  ensure
+    ENV['TEST_GAME_LANGUAGE'] = old_language
+  end
+
   def test_scene_marks_the_authenticated_player_row
     scene = DungeonCritters::Online::LeaderboardScene.new(DungeonCritters::Online::ControlledAsyncTransport.new)
     row = {
@@ -122,6 +148,34 @@ class LeaderboardMenuTest < Minitest::Test
       is_self: true
     }
 
-    assert_includes scene.send(:row_text, row), '2. * Luna_7'
+    assert_includes scene.send(:row_title, row), '2. * Luna_7'
+    assert_includes scene.send(:row_details, row), 'Med 8'
+  end
+
+  def test_scene_displays_and_scrolls_rectangular_ranking_entries
+    transport = DungeonCritters::Online::ControlledAsyncTransport.new
+    entries = 4.times.map do |index|
+      {
+        position: index + 1, alias: "Player#{index + 1}", medals: index,
+        species_caught: 4, play_time_seconds: 62, accepted_at: '2026-11-20T21:04:05Z',
+        is_self: index == 1
+      }
+    end
+    transport.enqueue_response(status: 200, headers: {}, body: JSON.generate(items: entries, next_cursor: nil))
+    scene = DungeonCritters::Online::LeaderboardScene.new(transport)
+    scene.send(:create_graphics)
+    scene.update_graphics
+
+    windows = scene.instance_variable_get(:@row_windows)
+    texts = scene.instance_variable_get(:@row_texts)
+    assert_equal 3, windows.length
+    assert windows.all?(&:visible)
+    assert_includes texts[1][0].text, '* Player2'
+    assert_equal '2026-11-20', texts[1][1].text
+    assert_includes texts[1][2].text, 'Esp 4'
+
+    scene.send(:scroll_rows, 1)
+    scene.update_graphics
+    assert_includes texts.last[0].text, 'Player4'
   end
 end

@@ -2,7 +2,9 @@
 
 require 'timeout'
 require 'tempfile'
+require 'stringio'
 require_relative '../test_helper'
+require_relative '../support/online_ui_stub'
 require_relative '../support/controlled_transport'
 require_relative '../../server/lib/dungeon_critters_server'
 
@@ -26,6 +28,8 @@ module Input
     LShift = :left_shift
     RShift = :right_shift
     F2 = :f2
+    F3 = :f3
+    F4 = :f4
 
     def self.press?(_key) = false
   end
@@ -33,6 +37,10 @@ module Input
   def self.get_text = nil
   def self.clear; end
   def self.trigger?(_key) = false
+end
+
+module Yuki
+  def self.get_clipboard = nil
 end
 
 module UI
@@ -54,6 +62,7 @@ module UI
       end
     end
     attr_reader :width, :height, :texts
+    attr_accessor :visible
 
     def initialize(_viewport, _x, _y, width, height)
       @width = width
@@ -63,7 +72,7 @@ module UI
 
     def window_builder = [16, 16, 8, 8, 16, 8]
 
-    def add_text(x, y, width, height, text)
+    def add_text(x, y, width, height, text, *)
       Text.new(text, x, y, width, height).tap { |entry| @texts << entry }
     end
   end
@@ -85,6 +94,65 @@ require_relative '../../scripts/00001 Online/00001 AuthScene'
 
 class AuthSceneTest < Minitest::Test
   RESPONSE_HEADERS = { 'Content-Type' => 'application/json' }.freeze
+
+  def test_map_account_shortcut_opens_account_scene
+    scene = Scene_Map.new
+    opened = []
+    scene.define_singleton_method(:call_scene) { |scene_class| opened << scene_class }
+    trigger = Scene_Map.auth_calls.fetch(:call_game_auth)
+
+    Input.stub(:trigger?, ->(key) { key == :START }) do
+      assert scene.instance_exec(&trigger)
+      scene.send(:call_game_auth)
+    end
+    assert_equal [DungeonCritters::Online::GameAuthScene], opened
+  end
+
+  def test_account_screen_uses_selected_language
+    old_language = ENV['TEST_GAME_LANGUAGE']
+    ENV['TEST_GAME_LANGUAGE'] = 'en'
+    auth = DungeonCritters::Online::GameAuth.new(transport: DungeonCritters::Online::ControlledTransport.new)
+    DungeonCritters::Online::GameAuthRuntime.configure(auth)
+    scene = DungeonCritters::Online::GameAuthScene.new
+    scene.send(:create_graphics)
+    scene.update_graphics
+    assert_includes scene.instance_variable_get(:@mode_text).text, 'Sign in'
+    assert_equal 'Email: ', scene.instance_variable_get(:@email_text).text
+    assert_includes scene.instance_variable_get(:@window).texts.last.text, 'Esc: back'
+  ensure
+    ENV['TEST_GAME_LANGUAGE'] = old_language
+    DungeonCritters::Online::GameAuthRuntime.clear_configuration
+  end
+
+  def test_verified_session_shows_a_visible_sign_out_action
+    old_language = ENV['TEST_GAME_LANGUAGE']
+    ENV['TEST_GAME_LANGUAGE'] = 'en'
+    transport = DungeonCritters::Online::ControlledTransport.new
+    auth = DungeonCritters::Online::GameAuth.new(transport: transport)
+    DungeonCritters::Online::GameAuthRuntime.configure(auth)
+    transport.enqueue_response(status: 200, headers: RESPONSE_HEADERS, body: session_json('access-1', 'refresh-1'))
+    assert auth.login(email: 'player@example.com', password: 'secret-password').wait(2).success?
+
+    scene = DungeonCritters::Online::GameAuthScene.new
+    scene.send(:create_graphics)
+    scene.update_graphics
+
+    assert_equal :logout, scene.instance_variable_get(:@mode)
+    assert_equal DungeonCritters::Online::Text.get(:logout_mode),
+                 scene.instance_variable_get(:@mode_text).text
+    assert_equal DungeonCritters::Online::Text.get(:logout_controls),
+                 scene.instance_variable_get(:@controls_text).text
+
+    transport.enqueue_response(status: 200, headers: RESPONSE_HEADERS, body: '{"revoked":true}')
+    Input.stub(:get_text, "\r") { scene.update_inputs }
+    Timeout.timeout(2) do
+      sleep(0.001) while scene.instance_variable_get(:@operation_pending) && (auth.update; true)
+    end
+    refute auth.authenticated?
+  ensure
+    ENV['TEST_GAME_LANGUAGE'] = old_language
+    DungeonCritters::Online::GameAuthRuntime.clear_configuration
+  end
 
   def test_shift_does_not_cancel_or_change_mode_while_entering_email
     auth = DungeonCritters::Online::GameAuth.new(transport: DungeonCritters::Online::ControlledTransport.new)
@@ -155,6 +223,21 @@ class AuthSceneTest < Minitest::Test
     assert_operator cloud.y + cloud.height * cloud.text.lines.count, :<=, controls.y
   end
 
+  def test_recovery_status_fits_before_cloud_status_in_both_languages
+    old_language = ENV['TEST_GAME_LANGUAGE']
+    scene = DungeonCritters::Online::GameAuthScene.new
+    scene.send(:create_graphics)
+    status = scene.instance_variable_get(:@status_text)
+    cloud = scene.instance_variable_get(:@cloud_status_text)
+    %w[en es].each do |language|
+      ENV['TEST_GAME_LANGUAGE'] = language
+      status.multiline_text = DungeonCritters::Online::Text.get(:recovery_request_accepted)
+      assert_operator status.y + status.height * status.text.lines.count, :<=, cloud.y
+    end
+  ensure
+    ENV['TEST_GAME_LANGUAGE'] = old_language
+  end
+
   def test_cancel_still_closes_account_without_shift
     DungeonCritters::Online::GameAuthRuntime.clear_configuration
     scene = DungeonCritters::Online::GameAuthScene.new
@@ -209,7 +292,7 @@ class AuthSceneTest < Minitest::Test
     scene = DungeonCritters::Online::GameAuthScene.new
     scene.send(:toggle_mode)
     form = scene.instance_variable_get(:@form)
-    form.input("player@example.com\nsecret-password")
+    form.input("player@example.com\nsecret-password\nsecret-password\n", confirmation_required: true)
 
     scene.send(:submit_registration)
     assert_empty form.password
@@ -227,6 +310,236 @@ class AuthSceneTest < Minitest::Test
     DungeonCritters::Online::GameAuthRuntime.clear_configuration
   end
 
+  def test_resends_verification_from_account_screen_without_creating_a_session
+    transport = DungeonCritters::Online::ControlledTransport.new
+    auth = DungeonCritters::Online::GameAuth.new(transport: transport)
+    DungeonCritters::Online::GameAuthRuntime.configure(auth)
+    transport.enqueue_response(status: 200, headers: RESPONSE_HEADERS, body: '{"sent":true}')
+    scene = DungeonCritters::Online::GameAuthScene.new
+    Input::Keyboard.stub(:press?, ->(key) { key == Input::Keyboard::F3 }) { scene.update_inputs }
+    assert_equal :resend, scene.instance_variable_get(:@mode)
+    form = scene.instance_variable_get(:@form)
+    form.input("player@example.com\nsecret-password\n")
+    scene.update_inputs
+    assert_empty form.password
+    Timeout.timeout(2) do
+      sleep(0.001) while scene.instance_variable_get(:@operation_pending) && (auth.update; true)
+    end
+    assert_equal '/v1/accounts/resend-verification', transport.requests.first.fetch(:path)
+    assert_equal({ 'email' => 'player@example.com', 'password' => 'secret-password' },
+                 JSON.parse(transport.requests.first.fetch(:body)))
+    assert_equal :login, scene.instance_variable_get(:@mode)
+    assert_match(/correo/, scene.instance_variable_get(:@status))
+    refute auth.authenticated?
+  ensure
+    DungeonCritters::Online::GameAuthRuntime.clear_configuration
+  end
+
+  def test_recovery_screen_requests_email_and_redeems_pasted_code_against_api
+    store = DungeonCritters::Server::InMemoryStore.new
+    hasher = Object.new
+    def hasher.digest(password) = password
+    def hasher.verify(password, digest) = password == digest
+    messages = []
+    mailer = Object.new
+    mailer.define_singleton_method(:send_verification) { |email:, token:| messages << token }
+    accounts = DungeonCritters::Server::AccountService.new(store: store, hasher: hasher, mailer: mailer)
+    sessions = DungeonCritters::Server::SessionService.new(store: store, hasher: hasher)
+    accounts.register(email: 'player@example.invalid', password: 'a secure password')
+    accounts.verify_email(token: messages.last)
+    old_session = sessions.login(email: 'player@example.invalid', password: 'a secure password')
+    delivery = Object.new
+    delivery.define_singleton_method(:ensure_available!) { true }
+    delivery.define_singleton_method(:enqueue) { |email:, token:| messages << token }
+    recovery = DungeonCritters::Server::RecoveryService.new(store: store, delivery: delivery)
+    app = DungeonCritters::Server::App.new(
+      account_service: accounts, session_service: sessions, recovery_service: recovery
+    )
+    transport = Object.new
+    transport.define_singleton_method(:request) do |method:, path:, headers:, body: nil|
+      status, response_headers, response_body = app.call(
+        'REQUEST_METHOD' => method.to_s.upcase, 'PATH_INFO' => path,
+        'CONTENT_LENGTH' => body.to_s.bytesize.to_s, 'rack.input' => StringIO.new(body.to_s)
+      )
+      DungeonCritters::Online::ControlledTransport::Response.new(status, response_headers, response_body.join)
+    end
+    auth = DungeonCritters::Online::GameAuth.new(transport: transport)
+    DungeonCritters::Online::GameAuthRuntime.configure(auth)
+    scene = DungeonCritters::Online::GameAuthScene.new
+    Input::Keyboard.stub(:press?, ->(key) { key == Input::Keyboard::F4 }) { scene.update_inputs }
+    assert_equal :recovery_email, scene.instance_variable_get(:@mode)
+    Input.stub(:get_text, "player@example.invalid\n") { scene.update_inputs }
+    Timeout.timeout(2) { sleep(0.001) while scene.instance_variable_get(:@operation_pending) && (auth.update; true) }
+    assert_equal :recovery_token, scene.instance_variable_get(:@mode)
+    token = messages.last
+    Yuki.stub(:get_clipboard, token) { Input.stub(:get_text, "\x16\n") { scene.update_inputs } }
+    assert_empty scene.instance_variable_get(:@recovery_form).code
+    Timeout.timeout(2) { sleep(0.001) while scene.instance_variable_get(:@operation_pending) && (auth.update; true) }
+    assert auth.authenticated?
+    refute_includes scene.instance_variable_get(:@status), token
+    assert_raises(DungeonCritters::Server::AuthenticationError) do
+      sessions.current(access_token: old_session.fetch('access_token'))
+    end
+  ensure
+    DungeonCritters::Online::GameAuthRuntime.clear_configuration
+  end
+
+  def test_login_reports_password_attempt_rate_limit
+    transport = DungeonCritters::Online::ControlledTransport.new
+    auth = DungeonCritters::Online::GameAuth.new(transport: transport)
+    DungeonCritters::Online::GameAuthRuntime.configure(auth)
+    transport.enqueue_response(status: 429, headers: RESPONSE_HEADERS, body: '{"code":"rate_limited"}')
+    scene = DungeonCritters::Online::GameAuthScene.new
+    scene.instance_variable_get(:@form).input("player@example.com\nsecret-password\n")
+    scene.update_inputs
+    Timeout.timeout(2) do
+      sleep(0.001) while scene.instance_variable_get(:@operation_pending) && (auth.update; true)
+    end
+    assert_match(/espera/i, scene.instance_variable_get(:@status))
+    refute auth.authenticated?
+  ensure
+    DungeonCritters::Online::GameAuthRuntime.clear_configuration
+  end
+
+  def test_login_reports_unavailable_account_service
+    transport = DungeonCritters::Online::ControlledTransport.new
+    auth = DungeonCritters::Online::GameAuth.new(transport: transport)
+    DungeonCritters::Online::GameAuthRuntime.configure(auth)
+    transport.enqueue_response(status: 503, headers: RESPONSE_HEADERS, body: '{"code":"service_unavailable"}')
+    scene = DungeonCritters::Online::GameAuthScene.new
+    scene.instance_variable_get(:@form).input("player@example.com\nsecret-password\n")
+    scene.update_inputs
+    Timeout.timeout(2) do
+      sleep(0.001) while scene.instance_variable_get(:@operation_pending) && (auth.update; true)
+    end
+    assert_match(/no disponible/i, scene.instance_variable_get(:@status))
+    refute auth.authenticated?
+  ensure
+    DungeonCritters::Online::GameAuthRuntime.clear_configuration
+  end
+
+  def test_resend_reports_rate_limit_without_claiming_delivery
+    transport = DungeonCritters::Online::ControlledTransport.new
+    auth = DungeonCritters::Online::GameAuth.new(transport: transport)
+    DungeonCritters::Online::GameAuthRuntime.configure(auth)
+    transport.enqueue_response(status: 429, headers: RESPONSE_HEADERS, body: '{"code":"rate_limited"}')
+    scene = DungeonCritters::Online::GameAuthScene.new
+    Input::Keyboard.stub(:press?, ->(key) { key == Input::Keyboard::F3 }) { scene.update_inputs }
+    scene.instance_variable_get(:@form).input("player@example.com\nsecret-password\n")
+    scene.update_inputs
+    Timeout.timeout(2) do
+      sleep(0.001) while scene.instance_variable_get(:@operation_pending) && (auth.update; true)
+    end
+    assert_equal :resend, scene.instance_variable_get(:@mode)
+    assert_match(/espera/i, scene.instance_variable_get(:@status))
+  ensure
+    DungeonCritters::Online::GameAuthRuntime.clear_configuration
+  end
+
+  def test_unverified_login_can_resend_and_then_verify
+    now = Time.utc(2026, 1, 1)
+    store = DungeonCritters::Server::InMemoryStore.new
+    hasher = Object.new
+    def hasher.digest(password) = password
+    def hasher.verify(password, digest) = password == digest
+    messages = []
+    mailer = Object.new
+    mailer.define_singleton_method(:send_verification) { |email:, token:| messages << { email: email, token: token } }
+    accounts = DungeonCritters::Server::AccountService.new(store: store, hasher: hasher, mailer: mailer, clock: -> { now })
+    sessions = DungeonCritters::Server::SessionService.new(store: store, hasher: hasher, clock: -> { now })
+    accounts.register(email: 'player@example.invalid', password: 'a secure password')
+    now += 30 * 60
+    app = DungeonCritters::Server::App.new(account_service: accounts, session_service: sessions)
+    transport = Object.new
+    transport.define_singleton_method(:request) do |method:, path:, headers:, body: nil|
+      status, response_headers, response_body = app.call(
+        'REQUEST_METHOD' => method.to_s.upcase, 'PATH_INFO' => path,
+        'CONTENT_LENGTH' => body.to_s.bytesize.to_s, 'rack.input' => StringIO.new(body.to_s)
+      )
+      DungeonCritters::Online::ControlledTransport::Response.new(status, response_headers, response_body.join)
+    end
+    auth = DungeonCritters::Online::GameAuth.new(transport: transport)
+    DungeonCritters::Online::GameAuthRuntime.configure(auth)
+    scene = DungeonCritters::Online::GameAuthScene.new
+    scene.instance_variable_get(:@form).input("player@example.invalid\na secure password\n")
+    scene.update_inputs
+    Timeout.timeout(2) do
+      sleep(0.001) while scene.instance_variable_get(:@operation_pending) && (auth.update; true)
+    end
+    assert auth.authenticated?
+    refute auth.email_verified?
+    assert_equal :resend, scene.instance_variable_get(:@mode)
+    scene.update_graphics
+    assert_equal :resend, scene.instance_variable_get(:@mode)
+
+    scene.instance_variable_get(:@form).input("a secure password\n")
+    scene.update_inputs
+    Timeout.timeout(2) do
+      sleep(0.001) while scene.instance_variable_get(:@operation_pending) && (auth.update; true)
+    end
+    assert_equal :login, scene.instance_variable_get(:@mode)
+    assert_equal 2, messages.length
+    assert_equal({ 'verified' => true }, accounts.verify_email(token: messages.last.fetch(:token)))
+    assert auth.login(email: 'player@example.invalid', password: 'a secure password').wait(2).success?
+    assert auth.authenticated?
+  ensure
+    DungeonCritters::Online::GameAuthRuntime.clear_configuration
+  end
+
+  def test_unverified_session_can_be_signed_out_after_reopening_the_screen
+    transport = DungeonCritters::Online::ControlledTransport.new
+    auth = DungeonCritters::Online::GameAuth.new(transport: transport)
+    DungeonCritters::Online::GameAuthRuntime.configure(auth)
+    transport.enqueue_response(status: 200, headers: RESPONSE_HEADERS, body: JSON.generate(
+      'access_token' => 'restricted-access', 'refresh_token' => 'restricted-refresh', 'email_verified' => false
+    ))
+    assert auth.login(email: 'player@example.invalid', password: 'a secure password').wait(2).success?
+    scene = DungeonCritters::Online::GameAuthScene.new
+    assert_equal :resend, scene.instance_variable_get(:@mode)
+    Input::Keyboard.stub(:press?, ->(key) { key == Input::Keyboard::F4 }) { scene.update_inputs }
+    assert_equal :logout, scene.instance_variable_get(:@mode)
+    transport.enqueue_response(status: 200, headers: RESPONSE_HEADERS, body: '{"revoked":true}')
+    Input.stub(:trigger?, ->(key) { key == :A }) { scene.update_inputs }
+    Timeout.timeout(2) { sleep(0.001) while scene.instance_variable_get(:@operation_pending) && (auth.update; true) }
+    refute auth.authenticated?
+  ensure
+    DungeonCritters::Online::GameAuthRuntime.clear_configuration
+  end
+
+  def test_unverified_session_restored_after_screen_opens_shows_resend
+    started = Queue.new
+    release = Queue.new
+    transport = Object.new
+    transport.define_singleton_method(:request) do |**_request|
+      started << true
+      release.pop
+      DungeonCritters::Online::ControlledTransport::Response.new(
+        200, RESPONSE_HEADERS,
+        JSON.generate('access_token' => 'a', 'refresh_token' => 'r', 'email_verified' => false)
+      )
+    end
+    store = Object.new
+    def store.load = 'saved-token'
+    def store.save(_token); end
+    auth = DungeonCritters::Online::GameAuth.new(transport: transport, session_store: store)
+    DungeonCritters::Online::GameAuthRuntime.configure(auth)
+    Timeout.timeout(2) { started.pop }
+    scene = DungeonCritters::Online::GameAuthScene.new
+    assert_equal :login, scene.instance_variable_get(:@mode)
+    release << true
+    Timeout.timeout(2) { sleep(0.001) until auth.authenticated? }
+    scene.update_graphics
+    assert_equal :resend, scene.instance_variable_get(:@mode)
+    assert_equal DungeonCritters::Online::Text.get(:unverified_session_notice), scene.instance_variable_get(:@status)
+
+    Input::Keyboard.stub(:press?, ->(key) { key == Input::Keyboard::F2 }) { scene.update_inputs }
+    scene.update_graphics
+    assert_equal :login, scene.instance_variable_get(:@mode)
+  ensure
+    release << true if release
+    DungeonCritters::Online::GameAuthRuntime.clear_configuration
+  end
+
   def test_registration_reports_existing_account_and_validates_password
     transport = DungeonCritters::Online::ControlledTransport.new
     auth = DungeonCritters::Online::GameAuth.new(transport: transport)
@@ -234,12 +547,12 @@ class AuthSceneTest < Minitest::Test
     scene = DungeonCritters::Online::GameAuthScene.new
     scene.send(:toggle_mode)
     form = scene.instance_variable_get(:@form)
-    form.input("player@example.com\nshort")
+    form.input("player@example.com\nshort", confirmation_required: true)
     scene.send(:submit_registration)
     assert_empty transport.requests
     assert_match(/12 caracteres/, scene.instance_variable_get(:@status))
 
-    form.input('-long-password')
+    form.input("-long-password\nshort-long-password\n", confirmation_required: true)
     transport.enqueue_response(status: 409, headers: RESPONSE_HEADERS, body: '{"code":"account_unavailable"}')
     scene.send(:submit_registration)
     Timeout.timeout(2) do
@@ -251,13 +564,32 @@ class AuthSceneTest < Minitest::Test
     DungeonCritters::Online::GameAuthRuntime.clear_configuration
   end
 
+  def test_registration_rejects_mismatched_password_confirmation
+    transport = DungeonCritters::Online::ControlledTransport.new
+    auth = DungeonCritters::Online::GameAuth.new(transport: transport)
+    DungeonCritters::Online::GameAuthRuntime.configure(auth)
+    scene = DungeonCritters::Online::GameAuthScene.new
+    scene.send(:toggle_mode)
+    form = scene.instance_variable_get(:@form)
+    form.input("player@example.com\nsecret-password\nsecret-passwerd\n", confirmation_required: true)
+
+    scene.send(:submit_registration)
+
+    assert_empty transport.requests
+    assert_match(/no coinciden/i, scene.instance_variable_get(:@status))
+  ensure
+    DungeonCritters::Online::GameAuthRuntime.clear_configuration
+  end
+
   def test_registration_failure_does_not_claim_success
     transport = DungeonCritters::Online::ControlledTransport.new
     auth = DungeonCritters::Online::GameAuth.new(transport: transport)
     DungeonCritters::Online::GameAuthRuntime.configure(auth)
     scene = DungeonCritters::Online::GameAuthScene.new
     scene.send(:toggle_mode)
-    scene.instance_variable_get(:@form).input("player@example.com\nsecret-password")
+    scene.instance_variable_get(:@form).input(
+      "player@example.com\nsecret-password\nsecret-password\n", confirmation_required: true
+    )
     transport.enqueue_response(status: 503, headers: RESPONSE_HEADERS, body: '{"code":"service_unavailable"}')
     scene.send(:submit_registration)
     Timeout.timeout(2) do
@@ -340,7 +672,7 @@ class AuthSceneTest < Minitest::Test
     refute_includes auth.authorization_headers.inspect, 'refresh-2'
   end
 
-  def test_automatic_refresh_retries_transient_errors_with_bounded_backoff
+  def test_automatic_refresh_recovers_after_a_prolonged_outage
     now = Time.utc(2026, 11, 20, 20, 0, 0)
     transport = DungeonCritters::Online::ControlledTransport.new
     auth = DungeonCritters::Online::GameAuth.new(
@@ -378,10 +710,26 @@ class AuthSceneTest < Minitest::Test
     now += 4
     transport.enqueue_response(status: 503, headers: {}, body: 'offline')
     auth.update
-    auth.update
     wait_for_requests(transport, 4)
-    wait_for_status(auth, 'No se pudo renovar la sesión. Se detuvieron los reintentos.')
-    assert_equal 'No se pudo renovar la sesión. Se detuvieron los reintentos.', auth.status_message
+    expected_retry = now + 30
+    Timeout.timeout(2) { sleep(0.001) until auth.instance_variable_get(:@next_refresh_at) == expected_retry }
+    assert_equal 'No se pudo renovar la sesión. Reintentando...', auth.status_message
+    refute auth.requires_login?
+    auth.update
+    now += 29
+    auth.update
+    assert_equal 4, transport.requests.length
+
+    now += 1
+    transport.enqueue_response(
+      status: 200, headers: RESPONSE_HEADERS,
+      body: session_json('access-2', 'refresh-2', access_expires_at: now + 60)
+    )
+    auth.update
+    Timeout.timeout(2) do
+      sleep(0.001) until auth.authorization_headers == { 'Authorization' => 'Bearer access-2' }
+    end
+    assert_equal 5, transport.requests.length
     refute auth.requires_login?
   end
 
@@ -457,12 +805,13 @@ class AuthSceneTest < Minitest::Test
     assert Scene_Map.auth_calls.key?(:call_game_auth)
 
     files = Dir[File.expand_path('../../scripts/00001 Online/*.rb', __dir__)].sort
+    assert_operator files.index { |file| file.end_with?('00000 0 ProtectedSessionStore.rb') },
+                    :<,
+                    files.index { |file| file.end_with?('00000 AuthClient.rb') }
     assert_operator files.index { |file| file.end_with?('00000 AuthClient.rb') },
                     :<,
                     files.index { |file| file.end_with?('00001 AuthScene.rb') }
-    loader = File.read(
-      'C:\\Users\\JUAN2\\AppData\\Local\\Programs\\pokemon-studio\\resources\\psdk-binaries\\pokemonsdk\\scripts\\ScriptLoad.rb'
-    )
+    loader = File.read(File.expand_path('../../scripts/psdk_scripts/ScriptLoad.rb', __dir__))
     assert_operator loader.index('load_vscode_scripts(VSCODE_SCRIPT_PATH'),
                     :<,
                     loader.index('load_vscode_scripts(PROJECT_SCRIPT_PATH')

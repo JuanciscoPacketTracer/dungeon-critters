@@ -5,20 +5,22 @@ module DungeonCritters
     class CloudSaveMenuEntry
       class << self
         def register_with(menu)
-          menu.register_button(:open_cloud_saves) do
-            CloudSaveRuntime.configured? && GameAuthRuntime.configured? && GameAuthRuntime.authenticated?
-          end
+          menu.register_button(:open_cloud_saves) { true }
           menu.prepend(MenuMethods) unless menu.ancestors.include?(MenuMethods)
         end
       end
 
       module MenuMethods
         def open_cloud_saves
+          local_only = !CloudSaveRuntime.configured? || !GameAuthRuntime.configured? ||
+                       !GameAuthRuntime.authenticated? || !GameAuthRuntime.email_verified?
           call_scene(
             CloudSaveScene,
             CloudSaveRuntime.client,
             CloudSaveRuntime.local_slot,
-            CloudSaveRuntime.compatibility_id
+            CloudSaveRuntime.compatibility_id,
+            false,
+            local_only
           )
         end
       end
@@ -30,7 +32,8 @@ module DungeonCritters
       class << self
         def register_with(menu)
           menu.register_button(:open_public_profile) do
-            CloudSaveRuntime.api_available? && GameAuthRuntime.configured? && GameAuthRuntime.authenticated?
+            CloudSaveRuntime.api_available? && GameAuthRuntime.configured? &&
+              GameAuthRuntime.authenticated? && GameAuthRuntime.email_verified?
           end
           menu.prepend(MenuMethods) unless menu.ancestors.include?(MenuMethods)
         end
@@ -52,7 +55,7 @@ module DungeonCritters
           @client = client
           @operation = @client.request_async(method: :get, path: '/v1/me/profile')
           @alias_name = +''
-          @status = 'Consultando perfil...'
+          @status = Text.get(:profile_loading)
           @running = true
           @saving = false
           @ready = false
@@ -92,6 +95,7 @@ module DungeonCritters
         end
 
         def update_graphics
+          @base_ui&.update_background_animation
           if @operation
             response = @operation.poll
             if response
@@ -105,20 +109,20 @@ module DungeonCritters
                 @editing_alias = false
                 if @operation_kind == :load
                   @ready = true
-                  @status = 'Elige un alias público.'
+                  @status = Text.get(:profile_choose)
                 else
-                  @status = 'Alias actualizado.'
+                  @status = Text.get(:profile_updated)
                   @saving = false
                 end
               end
             end
           end
-          @alias_text.text = "Alias: #{@alias_name}" if @alias_text
+          @alias_text.text = Text.get(:alias_field, alias: @alias_name) if @alias_text
           update_status_text
         rescue StandardError => error
           @operation = nil
           @saving = false
-          @status = "No se pudo actualizar el perfil: #{error.message}"
+          @status = Text.get(:profile_failure, error: error.message)
           update_status_text
         end
 
@@ -126,12 +130,35 @@ module DungeonCritters
 
         def create_graphics
           create_viewport if respond_to?(:create_viewport, true)
-          @window = UI::Window.new(@viewport, 16, 48, 288, 144)
+          book = defined?(DungeonCritters::Online::BookUI)
+          theme = book ? DungeonCritters::Online::BookUI : nil
+          @base_ui = if book
+                       theme.base(@viewport)
+                     else
+                       UI::GenericBase.new(@viewport, [], UI::GenericBase::DEFAULT_KEYS, hide_background_and_button: true)
+                     end
+          @window = if book
+                      theme.window(@viewport, 16, 58, 288, 130)
+                    else
+                      UI::Window.new(@viewport, 16, 48, 288, 144)
+                    end
           builder = @window.window_builder
           width = @window.width - builder[4] - builder[-2]
-          @alias_text = @window.add_text(0, 0, width, 16, '')
-          @status_text = @window.add_text(0, 24, width, 16, '')
-          @window.add_text(0, 80, width, 16, 'Enter/A: guardar | Esc/B: volver')
+          if book
+            theme.add_text(@base_ui, 0, 14, 320, 30, Text.get(:hub_profile), align: 1,
+                           font: theme::FONT_HEADING, style: :heading)
+            theme.decorate(@base_ui, 80, 46)
+            theme.prepare_window(@window, font: theme::FONT_BODY)
+            @alias_text = theme.add_text(@window, 0, 0, width, 20, '')
+            @status_text = theme.add_text(@window, 0, 24, width, 50, '', font: theme::FONT_SMALL, style: :soft)
+            theme.add_text(@window, 0, 82, width, 14, Text.get(:profile_controls),
+                           font: theme::FONT_SMALL, style: :muted)
+            theme.decorate(@base_ui, 276, 186, theme::SEAL)
+          else
+            @alias_text = @window.add_text(0, 0, width, 16, '')
+            @status_text = @window.add_text(0, 24, width, 16, '')
+            @window.add_text(0, 80, width, 16, Text.get(:profile_controls))
+          end
         end
 
         def update_status_text
@@ -145,7 +172,7 @@ module DungeonCritters
           return unless @ready
 
           @saving = true
-          @status = 'Guardando alias...'
+          @status = Text.get(:profile_saving)
           @operation = @client.request_async(
             method: :patch,
             path: '/v1/me/profile',
@@ -157,45 +184,60 @@ module DungeonCritters
         def profile_error(response)
           code = JSON.parse(response.body.to_s).fetch('code')
           case code
-          when 'alias_unavailable' then 'Ese alias ya está en uso.'
-          when 'alias_change_limited' then 'El alias solo se puede cambiar una vez cada 30 días.'
-          when 'email_unverified' then 'Verifica el correo antes de guardar el alias.'
-          else "No se pudo actualizar el perfil (HTTP #{response.status}: #{code})."
+          when 'alias_unavailable' then Text.get(:alias_taken)
+          when 'alias_change_limited' then Text.get(:alias_limited)
+          when 'email_unverified' then Text.get(:email_unverified)
+          else Text.get(:profile_http_code, status: response.status, code: code)
           end
         rescue JSON::ParserError, KeyError
-          "No se pudo actualizar el perfil (HTTP #{response.status})."
+          Text.get(:profile_http, status: response.status)
         end
       end
 
       class CloudSaveScene < GamePlay::BaseCleanUpdate
-        VISIBLE_ROWS = 8
+        VISIBLE_ROWS = 4
 
-        def initialize(client, slot, compatibility_id)
+        def initialize(client, slot, compatibility_id, allow_restore = false, local_only = false)
           super()
+          @client = client
           @slot = slot
           @compatibility_id = compatibility_id
+          @allow_restore = allow_restore
+          @local_only = local_only
           @screen = CloudSaveHistoryScreen.new(client, slot)
-          @status = ''
+          @status = initial_status
           @confirming_restore = false
           @visible_offset = 0
+          @slot_candidates = nil
+          @slot_list_operation = if !local_only && client.respond_to?(:slots_async)
+                                   client.slots_async
+                                 end
+        rescue StandardError
+          @slot_list_operation = nil
         end
 
         def update_inputs
+          return true if @restore_operation
+          return update_comparison_inputs if @comparison
           return close if Input.trigger?(:B) && !@confirming_restore
+          return true if @local_only
           if Input.trigger?(:B) && @confirming_restore
-            @screen.cancel
+            @screen.discard_download
             @confirming_restore = false
-            @status = 'Restauración cancelada.'
+            @status = Text.get(:restore_cancelled)
             return false
           end
+          return true if @confirming_restore && !Input.trigger?(:A)
           if !@confirming_restore && Input.trigger?(:X) &&
              CloudSaveRuntime.slot_status(@slot) == :conflict
-            CloudSaveRuntime.resolve_local_conflict(@slot)
-            @status = CloudSaveRuntime.status
-            return false
+            return open_comparison
           end
           return navigate_selection(-1) if Input.trigger?(:UP)
           return navigate_selection(1) if Input.trigger?(:DOWN)
+          if @allow_restore && !@confirming_restore && TextInputControls.shift_pressed?
+            return navigate_slot(-1) if Input.trigger?(:LEFT)
+            return navigate_slot(1) if Input.trigger?(:RIGHT)
+          end
           return navigate_page(-1) if Input.trigger?(:LEFT) && @screen.has_previous_page?
           return navigate_page(1) if Input.trigger?(:RIGHT) && @screen.has_next_page?
           if Input.trigger?(:A) && @screen.state == :error
@@ -208,59 +250,189 @@ module DungeonCritters
         end
 
         def update_graphics
+          @base_ui&.update_background_animation
+          if @comparison
+            update_comparison_graphics
+            return
+          end
+          poll_slot_list
           @screen.update
+          finish_restore if @restore_operation
           if @screen.downloaded_version && !@confirming_restore
             @confirming_restore = true
-            @status = 'AVISO: al cargar una partida remota, Marshal puede ejecutar código Ruby. A: confirmar; B: cancelar.'
+            @status = Text.get(:restore_replace_warning)
           end
-          @status_text.text = status_text if @status_text
-          @slot_status_text.text = "Ranura #{@slot}: #{slot_status_label}" if @slot_status_text
-          @row_texts&.each_with_index do |text, index|
+          if @confirming_restore
+            render_restore_warning
+            return
+          end
+          if @status_text && @displayed_status != status_text
+            @displayed_status = status_text
+            @status_text.multiline_text = @displayed_status
+          end
+          @slot_status_text.text = Text.get(:slot_label, slot: @slot, status: slot_status_label) if @slot_status_text
+          @row_texts&.each_with_index do |texts, index|
             version = @screen.versions[@visible_offset + index]
-            text.text = version ? version_text(version, @visible_offset + index) : ''
+            texts[0].text = version ? version_text(version, @visible_offset + index) : ''
+            texts[1].text = version ? version_details(version) : ''
           end
-          @controls_text.text = controls_text if @controls_text
+          if @controls_text
+            @controls_text[0].text, @controls_text[1].text = controls_text
+          end
         end
 
         private
 
+        def render_restore_warning
+          @displayed_status = nil
+          @status_text.text = @status if @status_text
+          @slot_status_text.text = Text.get(:restore_replace_slot, slot: @slot) if @slot_status_text
+          warnings = %i[restore_backup_notice restore_marshal_notice restore_code_notice restore_trusted_notice]
+          @row_texts&.each_with_index do |texts, index|
+            texts[0].text = Text.get(warnings[index])
+            texts[1].text = ''
+          end
+          if @controls_text
+            @controls_text[0].text, @controls_text[1].text =
+              @restore_operation ? ['', ''] : [Text.get(:restore_confirm), Text.get(:cancel)]
+          end
+        end
+
         def create_graphics
           create_viewport if respond_to?(:create_viewport, true)
-          @stack = UI::SpriteStack.new(@viewport)
-          @status_text = @stack.add_text(8, 8, 300, 18, '')
-          @slot_status_text = @stack.add_text(8, 26, 300, 18, '')
-          @row_texts = VISIBLE_ROWS.times.map do |index|
-            @stack.add_text(8, 48 + (index * 20), 300, 18, '')
+          book = defined?(DungeonCritters::Online::BookUI)
+          theme = book ? DungeonCritters::Online::BookUI : nil
+          @base_ui = if book
+                       theme.base(@viewport)
+                     else
+                       UI::GenericBase.new(@viewport, [], UI::GenericBase::DEFAULT_KEYS, hide_background_and_button: true)
+                     end
+          @window = if book
+                      theme.window(@viewport, 8, 8, 304, 224)
+                    else
+                      UI::Window.new(@viewport, 8, 8, 304, 224)
+                    end
+          if book
+            theme.prepare_window(@window, font: theme::FONT_BODY)
+            content = theme_content_width(@window)
+            @status_text = theme.add_text(@window, 0, 0, content, 24, '', font: theme::FONT_SEMI)
+            theme.decorate(@window, [(content - 160) / 2, 0].max, 26)
+            @slot_status_text = theme.add_text(@window, 0, 36, content, 14, '', font: theme::FONT_SMALL, style: :muted)
+            @row_texts = VISIBLE_ROWS.times.map do |index|
+              y = 54 + (index * 26)
+              [
+                theme.add_text(@window, 6, y, content - 12, 16, ''),
+                theme.add_text(@window, 18, y + 17, content - 24, 13, '', font: theme::FONT_SMALL, style: :soft)
+              ]
+            end
+            @controls_text = [
+              theme.add_text(@window, 0, 172, content, 13, '', font: theme::FONT_SMALL, style: :muted),
+              theme.add_text(@window, 0, 190, content, 13, '', font: theme::FONT_SMALL, style: :muted)
+            ]
+          else
+            @status_text = @window.add_text(0, 0, 272, 16, '')
+            @slot_status_text = @window.add_text(0, 34, 272, 16, '')
+            @row_texts = VISIBLE_ROWS.times.map do |index|
+              [
+                @window.add_text(0, 52 + (index * 30), 272, 16, ''),
+                @window.add_text(12, 66 + (index * 30), 260, 16, '')
+              ]
+            end
+            @controls_text = [
+              @window.add_text(0, 174, 272, 16, ''),
+              @window.add_text(0, 190, 272, 16, '')
+            ]
           end
-          @controls_text = @stack.add_text(8, 220, 300, 18, '')
-          @screen.start_load
+          @comparison_window = if book
+                                 theme.window(@viewport, 8, 8, 304, 224)
+                               else
+                                 UI::Window.new(@viewport, 8, 8, 304, 224)
+                               end
+          @comparison_window.visible = false
+          if book
+            theme.prepare_window(@comparison_window, font: theme::FONT_BODY)
+            content = theme_content_width(@comparison_window)
+            @comparison_title = theme.add_text(@comparison_window, 0, 0, content, 30, Text.get(:compare_title),
+                                               font: theme::FONT_HEADING, style: :heading)
+            theme.decorate(@comparison_window, [(content - 160) / 2, 0].max, 34)
+            @comparison_local_label = theme.add_text(@comparison_window, 0, 44, content, 14,
+                                                     Text.get(:compare_local), font: theme::FONT_SMALL, style: :muted)
+            @comparison_local_texts = [62, 78, 94].map do |y|
+              theme.add_text(@comparison_window, 0, y, content, 13, '', font: theme::FONT_SMALL, style: :soft)
+            end
+            @comparison_remote_label = theme.add_text(@comparison_window, 0, 112, content, 14,
+                                                      Text.get(:compare_remote), font: theme::FONT_SMALL, style: :muted)
+            @comparison_remote_texts = [130, 146, 162].map do |y|
+              theme.add_text(@comparison_window, 0, y, content, 13, '', font: theme::FONT_SMALL, style: :soft)
+            end
+            @comparison_status = theme.add_text(@comparison_window, 0, 180, content, 13, '', font: theme::FONT_SMALL)
+            @comparison_controls = theme.add_text(@comparison_window, 0, 194, content, 13, '',
+                                                  font: theme::FONT_SMALL, style: :muted)
+          else
+            @comparison_title = @comparison_window.add_text(0, 0, 272, 16, Text.get(:compare_title))
+            @comparison_local_label = @comparison_window.add_text(0, 22, 272, 16, Text.get(:compare_local))
+            @comparison_local_texts = [38, 54, 70].map { |y| @comparison_window.add_text(0, y, 272, 16, '') }
+            @comparison_remote_label = @comparison_window.add_text(0, 94, 272, 16, Text.get(:compare_remote))
+            @comparison_remote_texts = [110, 126, 142].map { |y| @comparison_window.add_text(0, y, 272, 16, '') }
+            @comparison_status = @comparison_window.add_text(0, 162, 272, 16, '')
+            @comparison_controls = @comparison_window.add_text(0, 190, 272, 16, '')
+          end
+          @screen.start_load unless @local_only
+        end
+
+        def theme_content_width(window)
+          builder = window.window_builder
+          window.width - builder[4] - builder[-2]
+        rescue StandardError
+          window.width
         end
 
         def status_text
-          return "No se pudo consultar o descargar: #{@screen.error}" if @screen.state == :error
-          return 'Consultando historial remoto...' if @screen.state == :loading && @status.empty?
+          return local_only_status if @local_only
+          return Text.get(:history_error, error: @screen.error) if @screen.state == :error
+          return Text.get(:history_loading) if @screen.state == :loading && @status.empty?
           return @status unless @status.empty?
-          return 'Esta ranura no tiene versiones remotas.' if @screen.versions.empty?
+          return Text.get(:history_empty) if @screen.versions.empty?
 
-          "Historial #{@slot}; score declarado"
+          Text.get(:history_title, slot: @slot)
+        end
+
+        def local_only_status
+          return Text.get(:auth_unconfigured) unless GameAuthRuntime.configured?
+          return Text.get(:cloud_unconfigured) unless CloudSaveRuntime.configured?
+          if GameAuthRuntime.authenticated? && !GameAuthRuntime.email_verified?
+            return Text.get(:hub_verify_required)
+          end
+
+          message = GameAuthRuntime.status_message
+          message.to_s.empty? ? Text.get(:hub_login_required) : message
         end
 
         def slot_status_label
           {
-            local: 'local; nube sin confirmar',
-            pending: 'sincronización pendiente',
-            synced: 'sincronizado',
-            conflict: 'conflicto; rama local disponible',
-            error: 'error; requiere atención'
-          }.fetch(CloudSaveRuntime.slot_status(@slot))
+            local: :slot_local, pending: :slot_pending, synced: :slot_synced,
+            conflict: :slot_conflict, error: :slot_error
+          }.fetch(scene_slot_status).then { |key| Text.get(key) }
+        end
+
+        def scene_slot_status
+          CloudSaveRuntime.slot_status(@slot)
+        rescue CloudSaveClient::ContractError, IOError, SystemCallError => error
+          @status = Text.get(:cloud_pending_error, error: error.message)
+          :error
         end
 
         def version_text(version, index)
           marker = index == @screen.selected_index ? '> ' : '  '
-          parent = version['parent_version_id'] ? version['parent_version_id'][0, 8] : 'root'
+          parent = version['parent_version_id'] ? version['parent_version_id'][0, 8] : Text.get(:history_root)
           accepted_on = version['accepted_at'][0, 10]
-          play_time = format_play_time(version['play_time_seconds'])
-          "#{marker}#{version['status']} #{accepted_on} p#{parent} M#{version['medals']} S#{version['species_caught']} T#{play_time}"
+          status = { 'accepted' => :history_accepted, 'conflict' => :history_conflict }.fetch(version['status'])
+          "#{marker}#{Text.get(status)} #{accepted_on} p#{parent}"
+        end
+
+        def version_details(version)
+          Text.get(:version_details, medals: version['medals'], species: version['species_caught'],
+                   time: format_play_time(version['play_time_seconds']))
         end
 
         def format_play_time(seconds)
@@ -270,52 +442,243 @@ module DungeonCritters
         end
 
         def controls_text
-          return 'A: confirmar carga remota | B: cancelar' if @confirming_restore
+          return ['', Text.get(:back)] if @local_only
+          return [Text.get(:restore_confirm), Text.get(:cancel)] if @confirming_restore
 
-          controls = ['Arriba/abajo: seleccionar']
-          controls << if CloudSaveRuntime.remote_restore_enabled?
-                        'A: recuperar copia'
-                      else
-                        'A: recuperar (desactivado)'
-                      end
-          controls << 'X: usar rama local' if CloudSaveRuntime.slot_status(@slot) == :conflict
-          controls << 'Izquierda/derecha: páginas' if @screen.has_previous_page? || @screen.has_next_page?
-          controls << 'B: volver'
-          controls.join(' | ')
+          navigation = [Text.get(:select_rows)]
+          navigation << Text.get(:restore_slot_controls) if @allow_restore
+          actions = if scene_slot_status == :conflict
+                      [Text.get(:compare_open)]
+                    else
+                      [Text.get(@allow_restore && CloudSaveRuntime.remote_restore_enabled? ? :restore_action : :restore_disabled_action)]
+                    end
+          actions << Text.get(:back)
+          actions.unshift(Text.get(:page_navigation)) if @screen.has_previous_page? || @screen.has_next_page?
+          [navigation.join(' | '), actions.join(' | ')]
         end
 
         def activate_selection
           if @confirming_restore
             restore_selected_version
+          elsif scene_slot_status == :conflict
+            open_comparison
+          elsif !@allow_restore
+            @status = Text.get(:restore_title_only)
           elsif !CloudSaveRuntime.remote_restore_enabled?
-            @status = 'La recuperación remota está desactivada hasta completar la validación en otro Windows (#43).'
+            @status = Text.get(:restore_config_off)
           elsif @screen.selected_version
             @screen.download_selected
             @status = ''
           end
         end
 
-        def restore_selected_version
-          destination = CloudSaveRuntime.available_restore_filename
-          unless destination
-            @status = 'No hay una ranura local vacía disponible para recuperar esta versión.'
-            @confirming_restore = false
+        def initial_status
+          return '' if @local_only
+          return Text.get(:restore_title_only) unless @allow_restore
+          return Text.get(:restore_config_off) unless CloudSaveRuntime.remote_restore_enabled?
+
+          ''
+        end
+
+        def open_comparison
+          local = CloudSaveRuntime.conflict_details(@slot)
+          unless local
+            @status = Text.get(:compare_failed, error: Text.get(:compare_unknown))
+            return false
+          end
+
+          @comparison_local = local
+          upload_id = local.fetch('upload_id')
+          raise CloudSaveClient::ContractError, 'invalid local upload id' unless upload_id.is_a?(String) && !upload_id.empty?
+
+          @comparison_fallback = local_comparison_version
+          @comparison = CloudSaveConflictComparison.new(
+            @client, @slot, local['conflict_version_id'], expected_local: local
+          )
+          @comparison.start_load
+          @window.visible = false if @window
+          @comparison_window.visible = true if @comparison_window
+          false
+        rescue StandardError => error
+          @comparison = nil
+          @status = Text.get(:compare_failed, error: error.message)
+          false
+        end
+
+        def update_comparison_inputs
+          if Input.trigger?(:B)
+            close_comparison
+          elsif Input.trigger?(:A) && @comparison.state == :error
+            @comparison.start_load
+          elsif Input.trigger?(:A) && @comparison.state == :ready
+            expected_head = @comparison.remote_version&.fetch('version_id')
+            resolved = CloudSaveRuntime.resolve_local_conflict(
+              @slot, upload_id: @comparison_local.fetch('upload_id'),
+              expected_head_known: true, expected_head_id: expected_head
+            )
+            close_comparison
+            @status = resolved ? CloudSaveRuntime.status : Text.get(:compare_failed, error: Text.get(:compare_unknown))
+          end
+          false
+        end
+
+        def close_comparison
+          @comparison.cancel
+          @comparison = nil
+          @window.visible = true if @window
+          @comparison_window.visible = false if @comparison_window
+          false
+        end
+
+        def update_comparison_graphics
+          @comparison.update
+          ready = @comparison.state == :ready
+          local = @comparison.local_version || @comparison_fallback if ready
+          @comparison_local_label.text = comparison_label(:compare_local, local)
+          @comparison_remote_label.text = comparison_label(:compare_remote, ready ? @comparison.remote_version : nil)
+          render_comparison_version(@comparison_local_texts, local) if @comparison_local_texts
+          render_comparison_version(@comparison_remote_texts, ready ? @comparison.remote_version : nil) if
+            @comparison_remote_texts
+          @comparison_status.multiline_text = if @comparison.state == :error
+                                               Text.get(:compare_failed, error: @comparison.error)
+                                             elsif ready
+                                               @comparison.remote_version ? '' : Text.get(:compare_empty)
+                                             else
+                                               Text.get(:compare_loading)
+                                             end
+          controls = if ready
+                       :compare_use_local
+                     elsif @comparison.state == :error
+                       :compare_retry
+                     else
+                       :back
+                     end
+          @comparison_controls.text = Text.get(controls)
+        end
+
+        def comparison_label(key, version)
+          id = version && version['version_id']
+          id ? "#{Text.get(key)} ##{id[0, 8]}" : Text.get(key)
+        end
+
+        def local_comparison_version
+          score = @comparison_local.fetch('score')
+          {
+            'status' => 'conflict', 'parent_version_id' => @comparison_local['parent_version_id'],
+            'accepted_at' => nil, 'medals' => score.fetch('medals'),
+            'species_caught' => score.fetch('species_caught'), 'play_time_seconds' => score.fetch('play_time_seconds'),
+            'game_version' => @comparison_local.fetch('game_version'), 'psdk_version' => @comparison_local.fetch('psdk_version'),
+            'compatibility_id' => @comparison_local.fetch('compatibility_id')
+          }
+        end
+
+        def render_comparison_version(texts, version)
+          unless version
+            texts.each { |text| text.text = '' }
             return
           end
 
-          CloudSaveRestorer.new.restore(
-            @screen.downloaded_version,
-            destination: destination,
-            expected_compatibility_id: @compatibility_id,
-            save_header: CloudSaveRuntime.save_header,
-            confirmed: true
-          )
-          restored_slot = CloudSaveRuntime.slot_for_filename(destination)
-          @status = "Copia recuperada en una nueva ranura (#{restored_slot}). Reinicia para seleccionarla."
+          parent = version['parent_version_id'] ? version['parent_version_id'][0, 8] : Text.get(:history_root)
+          date = version['accepted_at'] ? version['accepted_at'][0, 10] : Text.get(:compare_unknown)
+          status = version['status'] == 'conflict' ? :history_conflict : :history_accepted
+          texts[0].text = "#{Text.get(status)} #{date} p#{parent}"
+          texts[1].text = version_details(version)
+          texts[2].text = Text.get(:compare_build, game: version['game_version'], psdk: version['psdk_version'],
+                                   compat: version.fetch('compatibility_id')[0, 8])
+        end
+
+        def restore_selected_version
+          @restore_authorization = GameAuthRuntime.authorization_headers
+          unless @restore_authorization.is_a?(Hash) && !@restore_authorization['Authorization'].to_s.empty?
+            raise CloudSaveRestorer::RestoreError, 'authenticated session required'
+          end
+          @restore_operation = @client.request_async(method: :get, path: '/v1/me/profile')
+          @status = Text.get(:restore_checking)
+        rescue CloudSaveRestorer::RestoreError, CloudSaveClient::SessionRequiredError,
+               CloudSaveClient::TransportError, SystemCallError => error
+          @restore_authorization = nil
+          @status = Text.get(:restore_failure, error: error.message)
           @confirming_restore = false
-        rescue CloudSaveRestorer::RestoreError, SystemCallError => error
-          @status = "No se pudo recuperar la partida: #{error.message}"
-          @confirming_restore = false
+          @screen.discard_download
+        end
+
+        def finish_restore
+          finished = false
+          response = @restore_operation.poll
+          return unless response
+
+          finished = true
+          @restore_operation = nil
+          raise CloudSaveRestorer::RestoreError, "profile HTTP #{response.status}" unless response.status.to_i.between?(200, 299)
+          unless GameAuthRuntime.authorization_headers == @restore_authorization
+            raise CloudSaveRestorer::RestoreError, 'session changed during restore'
+          end
+          account_id = JSON.parse(response.body.to_s).fetch('user_id')
+          CloudSaveRuntime.restore_version(@screen.downloaded_version, slot: @slot,
+                                           account_id: account_id)
+          @status = Text.get(:restore_success, slot: @slot)
+        rescue CloudSaveRestorer::RestoreError, CloudSaveClient::ContractError, JSON::ParserError, KeyError, IOError,
+               SystemCallError, SocketError, Timeout::Error, OpenSSL::SSL::SSLError => error
+          finished = true
+          @restore_operation = nil
+          @status = Text.get(:restore_failure, error: error.message)
+        ensure
+          if finished
+            @restore_authorization = nil
+            @confirming_restore = false
+            @screen.discard_download
+          end
+        end
+
+        def navigate_slot(delta)
+          candidates = @slot_candidates
+          if candidates.nil? || candidates.empty?
+            slot = (@slot + delta).clamp(1, CloudSaveRuntime.maximum_restore_slot)
+            return false if slot == @slot
+
+            switch_slot(slot)
+            return false
+          end
+
+          current = candidates.index(@slot)
+          index = if current
+                    (current + delta).clamp(0, candidates.length - 1)
+                  else
+                    delta.positive? ? 0 : candidates.length - 1
+                  end
+          slot = candidates[index]
+          return false if slot == @slot
+
+          switch_slot(slot)
+          false
+        end
+
+        def switch_slot(slot)
+          @screen.cancel
+          @slot = slot
+          @screen = CloudSaveHistoryScreen.new(@client, slot)
+          @visible_offset = 0
+          @status = ''
+          @screen.start_load
+        end
+
+        def poll_slot_list
+          return unless @slot_list_operation
+
+          response = @slot_list_operation.poll
+          return unless response
+
+          @slot_list_operation = nil
+          return unless response.status.to_i.between?(200, 299)
+
+          items = CloudSaveClient.validate_slots(JSON.parse(response.body.to_s))
+          @slot_candidates = items.map { |item| item.fetch('slot') }.sort
+          return if @slot_candidates.empty? || @slot_candidates.include?(@slot)
+          return if @confirming_restore || @comparison
+
+          switch_slot(@slot_candidates.first)
+        rescue StandardError
+          @slot_candidates = nil
         end
 
         def navigate_selection(delta)
@@ -335,6 +698,7 @@ module DungeonCritters
         end
 
         def close
+          @slot_list_operation&.cancel if @slot_list_operation&.respond_to?(:cancel)
           @screen.cancel
           @running = false
           false
@@ -359,15 +723,25 @@ module DungeonCritters
         end
 
         def update_graphics
+          @base_ui&.update_background_animation
           refresh_options
           if @status_text && @displayed_status != hub_status
             @displayed_status = hub_status
             @status_text.multiline_text = @displayed_status
           end
+          book = defined?(DungeonCritters::Online::BookUI)
           @option_texts&.each_with_index do |text, index|
             option = @options[index]
-            marker = index == @selected_index ? '> ' : '  '
-            text.text = option ? "#{marker}#{option[:label]}" : ''
+            if book
+              text.text = option ? "#{DungeonCritters::Online::BookUI.roman(index + 1)}.  #{option[:label]}" : ''
+              DungeonCritters::Online::BookUI.paint(text, index == @selected_index ? :rubric : :ink)
+            else
+              marker = index == @selected_index ? '> ' : '  '
+              text.text = option ? "#{marker}#{option[:label]}" : ''
+            end
+          end
+          if book && @choice_ribbon
+            DungeonCritters::Online::BookUI.move(@choice_ribbon, 2, 94 + (@selected_index * 26))
           end
         end
 
@@ -375,42 +749,75 @@ module DungeonCritters
 
         def create_graphics
           create_viewport if respond_to?(:create_viewport, true)
-          @stack = UI::SpriteStack.new(@viewport)
-          @title_text = @stack.add_text(8, 12, 300, 24, 'Cuenta y nube')
-          @status_text = @stack.add_text(8, 40, 300, 16, '')
-          @option_texts = 4.times.map do |index|
-            @stack.add_text(8, 88 + (index * 26), 300, 22, '')
+          book = defined?(DungeonCritters::Online::BookUI)
+          theme = book ? DungeonCritters::Online::BookUI : nil
+          @base_ui = if book
+                       theme.base(@viewport)
+                     else
+                       UI::GenericBase.new(@viewport, [], UI::GenericBase::DEFAULT_KEYS, hide_background_and_button: true)
+                     end
+          @window = if book
+                      theme.window(@viewport, 8, 8, 304, 224)
+                    else
+                      UI::Window.new(@viewport, 8, 8, 304, 224)
+                    end
+          builder = @window.window_builder
+          width = @window.width - builder[4] - builder[-2]
+          if book
+            theme.prepare_window(@window, font: theme::FONT_BODY)
+            @title_text = theme.add_text(@window, 0, 0, width, 30, Text.get(:hub_title),
+                                         font: theme::FONT_HEADING, style: :heading)
+            theme.decorate(@window, [(width - 160) / 2, 0].max, 34)
+            @status_text = theme.add_text(@window, 0, 50, width, 36, '', font: theme::FONT_SMALL, style: :muted)
+            @option_texts = 4.times.map do |index|
+              theme.add_text(@window, 16, 94 + (index * 26), width - 16, 20, '')
+            end
+            @choice_ribbon = theme.decorate(@window, 2, 94, theme::RIBBON)
+            @controls_text = theme.add_text(@window, 0, 190, width, 14, Text.get(:hub_controls),
+                                            font: theme::FONT_SMALL, style: :muted)
+          else
+            @title_text = @window.add_text(0, 0, width, 16, Text.get(:hub_title))
+            @status_text = @window.add_text(0, 24, width, 16, '')
+            @option_texts = 4.times.map do |index|
+              @window.add_text(0, 76 + (index * 24), width, 16, '')
+            end
+            @controls_text = @window.add_text(0, 186, width, 16, Text.get(:hub_controls))
           end
-          @controls_text = @stack.add_text(8, 220, 300, 18, 'Arriba/abajo: seleccionar | A: abrir | B: volver')
         end
 
         def refresh_options
-          options = [{ label: 'Cuenta / iniciar o cerrar sesión', action: :account }]
+          options = [{ label: Text.get(:hub_account), action: :account }]
           if authenticated?
             if CloudSaveRuntime.configured?
-              options << { label: 'Historial de nube', action: :cloud_saves }
+              options << { label: Text.get(:hub_history), action: :cloud_saves }
             end
             if CloudSaveRuntime.api_available?
-              options << { label: 'Perfil público', action: :profile }
+              options << { label: Text.get(:hub_profile), action: :profile }
             end
           end
           if defined?(LeaderboardMenuEntry) && LeaderboardMenuEntry.transport &&
              defined?(LeaderboardScene)
-            options << { label: 'Ranking casual', action: :leaderboard }
+            options << { label: Text.get(:hub_ranking), action: :leaderboard }
           end
           @options = options
           @selected_index = @selected_index.clamp(0, [@options.length - 1, 0].max)
         end
 
         def hub_status
-          return 'Inicia sesión para consultar tu perfil e historial.' unless authenticated?
-          return "Nube: #{CloudSaveRuntime.status}" if CloudSaveRuntime.api_available?
+          if GameAuthRuntime.configured? && GameAuthRuntime.status_message
+            return GameAuthRuntime.status_message
+          end
+          if GameAuthRuntime.configured? && GameAuthRuntime.authenticated? && !GameAuthRuntime.email_verified?
+            return Text.get(:hub_verify_required)
+          end
+          return Text.get(:hub_login_required) unless authenticated?
+          return Text.get(:cloud_status, status: CloudSaveRuntime.status, hint: '') if CloudSaveRuntime.api_available?
 
-          'El ranking público está disponible sin sesión.'
+          Text.get(:hub_public)
         end
 
         def authenticated?
-          GameAuthRuntime.configured? && GameAuthRuntime.authenticated?
+          GameAuthRuntime.configured? && GameAuthRuntime.authenticated? && GameAuthRuntime.email_verified?
         end
 
         def move_selection(delta)
@@ -427,7 +834,8 @@ module DungeonCritters
               CloudSaveScene,
               CloudSaveRuntime.client,
               CloudSaveRuntime.local_slot,
-              CloudSaveRuntime.compatibility_id
+              CloudSaveRuntime.compatibility_id,
+              true
             )
           when :profile
             call_scene(PublicProfileScene, CloudSaveRuntime.client)
@@ -454,13 +862,49 @@ module DungeonCritters
           @online_bg = add_sprite(160, 216, 'shader_bg')
           @online_bg.ox = @online_bg.width / 2
           @online_bg.shader = @shader
-          add_text(160, 218, 0, 24, 'Cuenta y nube', 1, 1, color: 9)
+          if defined?(DungeonCritters::Online::BookUI)
+            theme = DungeonCritters::Online::BookUI
+            label = nil
+            with_font(theme::FONT_HEADING) do
+              label = add_text(160, 214, 0, 28, DungeonCritters::Online::Text.get(:hub_title), 1, 1, color: theme::COLOR_IDS[:light])
+            end
+            theme.paint(label, :light)
+          else
+            add_text(160, 218, 0, 24, DungeonCritters::Online::Text.get(:hub_title), 1, 1, color: 9)
+          end
           @online_bg.visible = false
         end
 
         def index=(index)
           super
           @online_bg.visible = index == 2 if @online_bg
+        end
+
+        # Style the engine Play/Credits labels with the book fonts. The labels
+        # themselves stay localized: Play comes from PSDK's own text file and
+        # Credits comes from the project CSV catalogue (title_credits).
+        def create_play_text
+          theme = book_title_theme
+          return super unless theme
+
+          @font_id = theme::FONT_HEADING
+          add_text(160, 163, 0, 28, text_get(32, 77).capitalize, 1, 1,
+                   color: theme::COLOR_IDS[:light])
+        end
+
+        def create_credit_text
+          theme = book_title_theme
+          return super unless theme
+
+          @font_id = theme::FONT_HEADING
+          add_text(160, 188, 0, 28, DungeonCritters::Online::Text.get(:title_credits), 1, 1,
+                   color: theme::COLOR_IDS[:light])
+        end
+
+        private
+
+        def book_title_theme
+          defined?(DungeonCritters::Online::BookUI) ? DungeonCritters::Online::BookUI : nil
         end
       end
       UI::TitleControls.prepend(OnlineTitleControls) unless UI::TitleControls.ancestors.include?(OnlineTitleControls)

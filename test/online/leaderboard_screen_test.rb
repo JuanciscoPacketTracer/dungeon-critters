@@ -47,12 +47,13 @@ class LeaderboardScreenTest < Minitest::Test
           species_caught: 42,
           play_time: '01:02:03',
           accepted_at: '2026-11-20T21:04:05Z',
-          is_self: true
+          is_self: true,
+          party: []
         }
       ],
       screen.rows
     )
-    assert_equal '/v1/leaderboard?limit=20', transport.requests.first[:path]
+    assert_equal '/v1/leaderboard?limit=20&include_party=1', transport.requests.first[:path]
     assert_equal({ 'Accept' => 'application/json' }, transport.requests.first[:headers])
     assert_nil screen.next_cursor
   end
@@ -162,6 +163,30 @@ class LeaderboardScreenTest < Minitest::Test
     assert_match(/unknown fields: data/, screen.error)
   end
 
+  def test_consumes_optional_party_metadata_for_the_new_contract
+    party = [{ 'species_id' => 25, 'form' => 0, 'female' => false, 'shiny' => true, 'egg' => false }]
+    transport.enqueue_response(
+      status: 200,
+      headers: { 'Content-Type' => 'application/json' },
+      body: JSON.generate(
+        'items' => [
+          {
+            'position' => 1, 'alias' => 'Luna_7', 'medals' => 8, 'species_caught' => 42,
+            'play_time_seconds' => 3723, 'accepted_at' => '2026-11-20T21:04:05Z',
+            'is_self' => true, 'party' => party
+          }
+        ],
+        'next_cursor' => nil
+      )
+    )
+    screen = DungeonCritters::Online::LeaderboardScreen.new(transport)
+
+    screen.start_load
+    screen.update
+
+    assert_equal party, screen.rows.first.fetch(:party)
+  end
+
   def test_paginates_with_limit_and_before_cursor
     transport.enqueue_response(
       status: 200,
@@ -185,12 +210,12 @@ class LeaderboardScreenTest < Minitest::Test
     assert screen.has_next_page?
     assert screen.next_page
     screen.update
-    assert_equal '/v1/leaderboard?limit=20&before=cursor+2', transport.requests.last[:path]
+    assert_equal '/v1/leaderboard?limit=20&include_party=1&before=cursor+2', transport.requests.last[:path]
     refute screen.has_next_page?
     assert screen.has_previous_page?
     assert screen.previous_page
     screen.update
-    assert_equal '/v1/leaderboard?limit=20', transport.requests.last[:path]
+    assert_equal '/v1/leaderboard?limit=20&include_party=1', transport.requests.last[:path]
   end
 
   private
