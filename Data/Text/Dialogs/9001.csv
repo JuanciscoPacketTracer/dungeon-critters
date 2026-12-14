@@ -3,7 +3,7 @@ None,???,Niente,Nichts,Ningún objeto,없음,なし
 Master Balls,Master Balls,Master Ball,Meisterbälle,Master Balls,마스터볼,マスターボール
 Ultra Balls,Hyper Balls,Ultra Ball,Hyperbälle,Ultra Balls,하이퍼볼,ハイパーボール
 Great Balls,Super Balls,Mega Ball,Superbälle,Super Balls,수퍼볼,スーパーボール
-Rough Crates,Poké Balls,Poké Ball,Pokébälle,Poké Balls,몬스터볼,モンスターボール
+Rough Crates,Critter Cells,Critter Cell,Pokébälle,Critter Cells,몬스터볼,モンスターボール
 Safari Balls,Safari Balls,Safari Ball,Safaribälle,Safari Balls,사파리볼,サファリボール
 Net Balls,Filet Balls,Rete Ball,Netzbälle,Malla Balls,넷트볼,ネットボール
 Dive Balls,Scuba Balls,Sub Ball,Tauchbälle,Buceo Balls,다이브볼,ダイブボール
@@ -1138,7 +1138,7 @@ N-Lunarizers,Necrolunas,Necrolunix,Necrolun,Necrolunas,네크로플러스루나,
 N-Solarizers,Necrosols,Necrosolix,Necrosol,Necrosoles,네크로플러스솔,ネクロプラスソル
 N-Lunarizers,Necrolunas,Necrolunix,Necrolun,Necrolunas,네크로플러스루나,ネクロプラスルナ
 Ilima Normalium Zs,Cristaux Z Althéo,Normium Z Liam,Elimas Normium Z,Cristales Z (Liam),일리마의 노말Z,イリマノーマルＺ
-Left Poké Balls,Poké Balls données,Poké Ball altrui,Nachlassbälle,Poké Balls Ajenas,남겨진 볼,のこされたボール
+Left Critter Cells,Critter Cells données,Critter Cell altrui,Nachlassbälle,Critter Cells Ajenas,남겨진 볼,のこされたボール
 Roto Hatches,Moti-Couveuses,Cova’n’roll,Brutbons,Cupones Eclosión,알부화캡슐토이,タマゴふかポン
 Roto Bargains,Moti-Promos,Sconto’n’roll,Schnäppchenbons,Cupones Rebaja,할인캡슐토이,やすうりポン
 Roto Prize Money,Moti-Magots,Soldi’n’roll,Preisgeldbons,Cupones Botín,용돈캡슐토이,おこづかいポン
@@ -1150,3 +1150,35 @@ Roto HP Restores,Moti-Récup’ PV,PS’n’roll,KP-Bons,Cupones PS,HP회복캡�
 Roto PP Restores,Moti-Récup’ PP,PP’n’roll,AP-Bons,Cupones PP,PP회복캡슐토이,ＰＰかいふくポン
 Roto Boosts,Moti-Soutiens,Stat’n’roll,Statuswertebons,Cupones Refuerzo,응원캡슐토이,おうえんポン
 Roto Catches,Moti-Captures,Acchiappa’n’roll,Fangbons,Cupones Captura,잡기캡슐토이,つかまえポン
+Stick,Stick,Stick,Stick,Palo,Stick,Stick
+Copper Ore,Copper Ore,Copper Ore,Copper Ore,Mena de cobre,Copper Ore,Copper Ore
+Coal,Coal,Coal,Coal,Carbón,Coal,Coal
+Iron Ore,Iron Ore,Iron Ore,Iron Ore,Mena de hierro,Iron Ore,Iron Ore
+Copper Ingot,Copper Ingot,Copper Ingot,Copper Ingot,Lingote de cobre,Copper Ingot,Copper Ingot
+Moss Clump,Moss Clump,Moss Clump,Moss Clump,Grumo de musgo,Moss Clump,Moss Clump
+Fungal Spore,Fungal Spore,Fungal Spore,Fungal Spore,Espora fúngica,Fungal Spore,Fungal Spore
+Wood,Wood,Wood,Wood,Madera,Wood,Wood
+River Stone,River Stone,River Stone,River Stone,Piedra de río,River Stone,River Stone
+Water Essence,Water Essence,Water Essence,Water Essence,Esencia de agua,Water Essence,Water Essence
+Spirit Essence,Spirit Essence,Spirit Essence,Spirit Essence,Esencia espiritual,Spirit Essence,Spirit Essence
+Haunted Crystal,Haunted Crystal,Haunted Crystal,Haunted Crystal,Cristal embrujado,Haunted Crystal,Haunted Crystal
+Iron Ingot,Iron Ingot,Iron Ingot,Iron Ingot,Lingote de hierro,Iron Ingot,Iron Ingot
+Ancient Root Fiber,Ancient Root Fiber,Ancient Root Fiber,Ancient Root Fiber,Fibra de raíz antigua,Ancient Root Fiber,Ancient Root Fiber
+Luminous Sap,Luminous Sap,Luminous Sap,Luminous Sap,Savia luminosa,Luminous Sap,Luminous Sap
+Crystal Shard,Crystal Shard,Crystal Shard,Crystal Shard,Fragmento de cristal,Crystal Shard,Crystal Shard
+Meteorite Fragment,Meteorite Fragment,Meteorite Fragment,Meteorite Fragment,Fragmento de meteorito,Meteorite Fragment,Meteorite Fragment
+Quartz,Quartz,Quartz,Quartz,Cuarzo,Quartz,Quartz
+Luminous Crystal,Luminous Crystal,Luminous Crystal,Luminous Crystal,Cristal luminoso,Luminous Crystal,Luminous Crystal
+Magma Core,Magma Core,Magma Core,Magma Core,Núcleo de magma,Magma Core,Magma Core
+Sulfur,Sulfur,Sulfur,Sulfur,Azufre,Sulfur,Sulfur
+Nether Crystal,Nether Crystal,Nether Crystal,Nether Crystal,Cristal del inframundo,Nether Crystal,Nether Crystal
+Gold Ingot,Gold Ingot,Gold Ingot,Gold Ingot,Lingote de oro,Gold Ingot,Gold Ingot
+Rough Cell,Rough Cell,Rough Cell,Rough Cell,Celda Rústica,Rough Cell,Rough Cell
+Copper Cell,Copper Cell,Copper Cell,Copper Cell,Celda de Cobre,Copper Cell,Copper Cell
+Iron Cell,Iron Cell,Iron Cell,Iron Cell,Celda de Hierro,Iron Cell,Iron Cell
+Moss Cell,Moss Cell,Moss Cell,Moss Cell,Celda de Musgo,Moss Cell,Moss Cell
+River Cell,River Cell,River Cell,River Cell,Celda de Río,River Cell,River Cell
+Spirit Cell,Spirit Cell,Spirit Cell,Spirit Cell,Celda de Espíritu,Spirit Cell,Spirit Cell
+Root Cell,Root Cell,Root Cell,Root Cell,Celda de Raíz,Root Cell,Root Cell
+Starfall Cell,Starfall Cell,Starfall Cell,Starfall Cell,Celda de Estrella Fugaz,Starfall Cell,Starfall Cell
+Nether Cell,Nether Cell,Nether Cell,Nether Cell,Celda del Inframundo,Nether Cell,Nether Cell

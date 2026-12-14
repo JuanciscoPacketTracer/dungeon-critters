@@ -4,7 +4,7 @@ en,fr,it,de,es,ko,kana
 Battle,Attaque,Lotta,Kampf,Luchar,싸운다,たたかう
 Bag,Sac,Borsa,Beutel,Mochila,가방,バッグ
 Critter,Équipe,Critter,Critter,Critter,포켓몬,ポケモン
-Critter Cell,Poké Balls,Poké Ball,Pokébälle,Cápsula Critter,볼,ボール
+Critter Cell,Critter Cells,Critter Cell,Pokébälle,Cápsula Critter,볼,ボール
 Run,Fuite,Fuga,Flucht,Correr,도망간다,にげる
 Lv.,N.,L.,Lv. ,Nv. ,Lv.,Lv.
 [VAR NUM3(0000)],[VAR NUM3(0000)],[VAR NUM3(0000)],[VAR NUM3(0000)],[VAR NUM3(0000)],[VAR NUM3(0000)],[VAR NUM3(0000)]

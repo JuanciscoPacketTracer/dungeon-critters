@@ -44,7 +44,7 @@ Restore which move?,Restaurer les PP de quelle capacité ?,Quale?,Welche Attack
 HP/PP RESTORE,Soins PV/PP,Terapie PS/PP,KP-/AP- Erholung,Restaurar PS/PP,HP/PP 회복,HP/PP かいふく
 STATUS RESTORE,Soins statut,Terapie stato,Status- Heilmittel,Curación de estados,상태 회복,じょうたい かいふく
 [~ 44],[~ 44],[~ 44],[~ 44],[~ 44],[~ 44],[~ 44]
-POKÉ BALLS,Balls,Poké Ball,Bälle,Poké Balls,볼,ボール
+CRITTER CELLS,Balls,Critter Cell,Bälle,Critter Cells,볼,ボール
 BATTLE ITEMS,Objets combat,Strumenti lotta,Kampfitems,Obj. combate,배틀용,せんとうよう
 LAST USED ITEM,Dernier objet utilisé,Ultimo strumento usato,Zuletzt verwendetes Item,Último objeto usado,마지막에 쓴 도구,さいごにつかったどうぐ
 USE,Utiliser,Usa,Einsetzen,Usar,사용한다,つかう
@@ -52,7 +52,7 @@ USE,Utiliser,Usa,Einsetzen,Usar,사용한다,つかう
 It’s no good! It’s impossible to aim unless there is only one Critter!,Impossible de viser quand il y a plus d’un Critter !,Non puoi prendere la mira finché non rimane un solo Critter!,"Das klappt nicht! Man kann nicht zielen, wenn mehr als ein Critter da ist.",¡No se puede apuntar cuando hay más de un Critter!,안 되겠어! 1마리가 아니어서 목표를 정할 수가 없어...!,だめだ！　１ぴき　じゃないと ねらいが　さだまらない……！
 There is no room left in the PC!,Il n’y a plus de place dans le PC !,I Box del PC sono pieni!,Alle PC-Boxen sind voll!,¡No queda sitio en el PC!,박스가 가득 찼습니다!,ボックスが　いっぱいです！
 It’s no good! It’s impossible to aim at a Critter that’s not in sight!,Impossible de viser si aucun Critter n’est visible !,Non puoi prendere di mira un Critter che non si vede!,"Das wird nichts! Man kann nicht auf ein Critter zielen, das nicht zu sehen ist.",¡Es difícil apuntar a un Critter que no está a la vista!,안 되겠어! 포켓몬이 보이지 않아서 목표를 정할 수가 없어...!,だめだ！　ポケモンが　みえなくて ねらいが　さだまらない……！
-It’s impossible to aim without being focused!,Il faut se concentrer pour bien lancer !,Hai bisogno di più concentrazione per lanciare le Poké Ball!,"Wenn du dich nicht auf eine Sache konzentrierst, triffst du dein Ziel nie!",¡Hay que estar concentrado para poder apuntar bien!,집중하지 않으면 볼을 잘 던질 수 없어!,しゅうちゅう　しないと ボールは　じょうずに　なげられない！
+It’s impossible to aim without being focused!,Il faut se concentrer pour bien lancer !,Hai bisogno di più concentrazione per lanciare le Critter Cell!,"Wenn du dich nicht auf eine Sache konzentrierst, triffst du dein Ziel nie!",¡Hay que estar concentrado para poder apuntar bien!,집중하지 않으면 볼을 잘 던질 수 없어!,しゅうちゅう　しないと ボールは　じょうずに　なげられない！
 [VAR MOVE(0001)]’s effect prevents the item’s use on [VAR PKNICK(0000)]!,La capacité [VAR MOVE(0001)] empêche d’utiliser l’objet sur [VAR PKNICK(0000)] !,La mossa [VAR MOVE(0001)] impedisce di usare lo strumento su [VAR PKNICK(0000)]!,[VAR MOVE(0001)] verhindert den Einsatz des Items bei [VAR PKNICK(0000)]!,¡El efecto de [VAR MOVE(0001)] impide usar el objeto con [VAR PKNICK(0000)]!,[VAR MOVE(0001)]의 효과로 [VAR PKNICK(0000)]에게는 쓸 수 없습니다!,[VAR MOVE(0001)]の　こうかで [VAR PKNICK(0000)]には　つかえません！
 YES,Oui,Sì,Ja,Sí,예,はい
 NO,Non,No,Nein,No,아니요,いいえ
