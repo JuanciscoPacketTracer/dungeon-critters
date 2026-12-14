@@ -5,9 +5,10 @@ game does today, including known limitations. It does not replace the backend
 contract in [`server/README.md`](../server/README.md).
 
 The game is **local-first**. Local play, local saves and Credits work without a
-network. Online features are enabled when the game is started with
-`psdk-online.bat`; launching with `psdk.bat` keeps them disabled and leaves local
-play untouched.
+network. Online features are enabled by default when the game is started with
+`psdk.bat`; set `DUNGEON_CRITTERS_OFFLINE=1` to force local-only mode.
+`psdk-online.bat` remains a compatible alias and the launcher used for
+`--check`.
 
 UI labels below are shown as **English / Español**.
 
@@ -144,8 +145,8 @@ The key is the local save slot; the value is the account UUID.
 
 **Preconditions**
 
-- Online features are configured for this launch, normally with
-  `psdk-online.bat`.
+- Online features are configured for this launch, normally by starting with
+  `psdk.bat` (the same command used by Pokémon Studio).
 
 **Trigger:** Title → **Account and cloud / Cuenta y nube**.
 
@@ -580,12 +581,13 @@ The ranking shows only the presentation fields needed for the animated icons:
 
 ### 4.1 Online configuration
 
-- `psdk-online.bat` enables:
+- `psdk.bat` enables:
   - API URL,
   - CA bundle,
   - compatibility ID,
   - optional remote restore.
-- `psdk.bat` leaves online features off.
+- `DUNGEON_CRITTERS_OFFLINE=1` disables those variables and forces local mode.
+- `psdk-online.bat` is a compatible alias and provides `--check`.
 - Local saves, Credits and offline play never depend on the online configuration.
 
 ### 4.2 Compatibility

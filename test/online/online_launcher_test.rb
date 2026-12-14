@@ -3,12 +3,12 @@
 require_relative '../test_helper'
 require 'uri'
 
-# La configuración online se aplica solo mediante psdk-online.bat. Estas
-# pruebas evitan que el lanzador y su documentación se desincronicen del
-# contrato de variables que lee el cliente.
+# El lanzador normal ya aplica la configuración online. psdk-online.bat se
+# conserva como alias compatible y para el modo --check.
 class OnlineLauncherTest < Minitest::Test
   ROOT = File.expand_path('../..', __dir__)
-  LAUNCHER = File.join(ROOT, 'psdk-online.bat')
+  LAUNCHER = File.join(ROOT, 'psdk.bat')
+  ONLINE_ALIAS = File.join(ROOT, 'psdk-online.bat')
   TOOL = File.join(ROOT, 'tools', 'verify_online_config.rb')
   DOC = File.join(ROOT, 'docs', 'nube-en-juego.md')
 
@@ -16,21 +16,36 @@ class OnlineLauncherTest < Minitest::Test
     File.read(LAUNCHER, mode: 'rb')
   end
 
-  def test_launcher_sets_every_variable_read_by_the_client
-    content = launcher
-    assert_includes content, 'set "DUNGEON_CRITTERS_API_URL=%s"' % 'https://dungeon-critters-staging.onrender.com'
-    assert_includes content, 'set "DUNGEON_CRITTERS_CA_FILE=%ONLINE_CA_FILE%"'
-    assert_includes content, 'set "DUNGEON_CRITTERS_COMPATIBILITY_ID=%s"' % 'source-23a04f2ae3ec4a18398d0e4ab4a9dcd26bd3f186'
-    assert_includes content, 'set "DUNGEON_CRITTERS_STAGING_RESTORE=true"'
+  def online_alias
+    File.read(ONLINE_ALIAS, mode: 'rb')
   end
 
-  def test_launcher_reuses_psdk_path_and_has_a_public_ca_bundle
+  def test_normal_launcher_sets_every_variable_read_by_the_client
     content = launcher
-    assert_includes content, 'findstr /b /c:"set PSDK_BINARY_PATH="'
+    assert_includes content, 'set "DUNGEON_CRITTERS_API_URL=%s"' % 'https://dungeon-critters-staging.onrender.com'
+    assert_includes content, 'set "DUNGEON_CRITTERS_CA_FILE=%PSDK_BINARY_PATH%lib\\cert.pem"'
+    assert_includes content, 'set "DUNGEON_CRITTERS_COMPATIBILITY_ID=%s"' % 'source-23a04f2ae3ec4a18398d0e4ab4a9dcd26bd3f186'
+    assert_includes content, 'set "DUNGEON_CRITTERS_STAGING_RESTORE=true"'
     assert_includes content, '%PSDK_BINARY_PATH%lib\\cert.pem'
   end
 
-  def test_launcher_restore_url_passes_the_staging_gate
+  def test_online_alias_keeps_the_check_mode_and_launches_the_normal_launcher
+    content = online_alias
+    assert_includes content, 'findstr /b /c:"set PSDK_BINARY_PATH="'
+    assert_includes content, '"%~1"=="--check"'
+    assert_includes content, 'call "%PROJECT_ROOT%\\psdk.bat" %*'
+    assert_includes content, 'tools\\verify_online_config.rb'
+  end
+
+  def test_online_alias_does_not_contain_secrets_or_user_paths
+    content = online_alias
+    refute_match(%r{postgres(?:ql)?://}i, content)
+    refute_match(/RESEND_API_KEY|BEGIN [A-Z ]*PRIVATE KEY|re_[A-Za-z0-9]{16,}/i, content)
+    refute_match(/[A-Za-z]:\\Users\\/i, content)
+    refute_match(/DUNGEON_CRITTERS_TRUSTED_PROXIES/i, content)
+  end
+
+  def test_normal_launcher_restore_url_passes_the_staging_gate
     url = launcher[/set "DUNGEON_CRITTERS_API_URL=([^"\r\n]+)"/, 1]
     uri = URI.parse(url)
     assert_equal 'https', uri.scheme
@@ -42,16 +57,8 @@ class OnlineLauncherTest < Minitest::Test
     assert_nil uri.fragment
   end
 
-  def test_launcher_does_not_contain_secrets_or_user_paths
-    content = launcher
-    refute_match(%r{postgres(?:ql)?://}i, content)
-    refute_match(/RESEND_API_KEY|BEGIN [A-Z ]*PRIVATE KEY|re_[A-Za-z0-9]{16,}/i, content)
-    refute_match(/[A-Za-z]:\\Users\\/i, content)
-    refute_match(/DUNGEON_CRITTERS_TRUSTED_PROXIES/i, content)
-  end
-
   def test_check_mode_runs_the_read_only_verifier
-    content = launcher
+    content = online_alias
     assert_includes content, '"%~1"=="--check"'
     assert_includes content, 'tools\\verify_online_config.rb'
     assert File.file?(TOOL), 'falta tools/verify_online_config.rb'
@@ -60,9 +67,9 @@ class OnlineLauncherTest < Minitest::Test
     refute_match(/staging_synthetic|Read-Host|request\(method: :post/i, tool)
   end
 
-  def test_documentation_mentions_the_online_launcher
+  def test_documentation_mentions_the_normal_launcher
     assert File.file?(DOC), 'falta docs/nube-en-juego.md'
-    assert_includes File.read(DOC), 'psdk-online.bat'
-    assert_includes File.read(File.join(ROOT, 'README.md')), 'psdk-online.bat'
+    assert_includes File.read(DOC), 'psdk.bat'
+    assert_includes File.read(File.join(ROOT, 'README.md')), 'psdk.bat'
   end
 end

@@ -1,21 +1,29 @@
 # Nube y ranking en el juego
 
-Esta copia del proyecto puede iniciarse con las funciones online habilitadas
-contra el servicio de staging documentado. El juego sigue siendo local-first:
-si se inicia con `psdk.bat`, las funciones online quedan desactivadas y la
-partida local no depende de la red.
+Esta copia del proyecto inicia con las funciones online de staging habilitadas
+por defecto. El juego sigue siendo local-first: si no hay red o el jugador
+fuerza el modo local, la partida local no depende de la nube.
 
 ## Inicio rápido
 
 Desde la raíz del repositorio:
 
 ```powershell
-.\psdk-online.bat
+.\psdk.bat
 ```
 
-El lanzador aplica la configuración de staging solo a ese proceso del juego y
-después llama a `psdk.bat`, de modo que la ruta local de PSDK se mantiene en un
-único archivo. No escribe variables en el entorno de Windows.
+Ese es el mismo comando que usa Pokémon Studio (`cmd.exe /c psdk.bat debug`), así
+que las funciones online ya están disponibles al abrir el proyecto normalmente.
+`psdk-online.bat` se conserva como alias compatible y para el modo de
+verificación.
+
+Para forzar el modo local:
+
+```powershell
+$env:DUNGEON_CRITTERS_OFFLINE = '1'
+.\psdk.bat
+Remove-Item Env:DUNGEON_CRITTERS_OFFLINE
+```
 
 Para comprobar la configuración sin abrir el juego:
 
@@ -68,8 +76,9 @@ ignora aunque esté en `true`.
    `Marshal`, comprueba la cuenta y conserva el archivo anterior con el sufijo
    `.pre-cloud-restore-....bak`. Tras restaurar se vuelve al título y se elige
    Jugar; no hace falta reiniciar. Si la pantalla del hub muestra que la carga
-   está desactivada por la configuración de arranque, inicia el juego con
-   `psdk-online.bat`.
+   está desactivada por la configuración de arranque, revisa que
+   `DUNGEON_CRITTERS_STAGING_RESTORE` no haya quedado desactivada en tu
+   lanzamiento local.
 4. **Ranking.** El menú de pausa abre *Ranking*, con paginación de 20 entradas
    por página y filas propias marcadas. También se puede abrir desde el hub.
    El servidor solo admite `GET /v1/leaderboard` público y no expone `user_id`.

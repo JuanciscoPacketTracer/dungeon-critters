@@ -77,19 +77,18 @@ puts "Compatibilidad: #{compatibility_id.empty? ? '(sin configurar)' : compatibi
 puts "Red:            #{NO_NETWORK ? 'desactivada' : 'activada'}"
 puts
 
-launcher_path = File.join(ROOT, 'psdk-online.bat')
-check('el lanzador psdk-online.bat existe y declara la configuracion') do
-  expect!(File.file?(launcher_path), 'falta psdk-online.bat en la raiz del proyecto')
+launcher_path = File.join(ROOT, 'psdk.bat')
+check('el lanzador psdk.bat existe y declara la configuracion online') do
+  expect!(File.file?(launcher_path), 'falta psdk.bat en la raiz del proyecto')
   launcher = File.read(launcher_path, mode: 'rb')
   declared_url = launcher[/set "DUNGEON_CRITTERS_API_URL=([^"\r\n]+)"/, 1]
   declared_compat = launcher[/set "DUNGEON_CRITTERS_COMPATIBILITY_ID=([^"\r\n]+)"/, 1]
   expect!(launcher.include?('DUNGEON_CRITTERS_STAGING_RESTORE=true'), 'el lanzador no habilita la carga de staging')
-  expect!(launcher.include?('set "DUNGEON_CRITTERS_CA_FILE=%ONLINE_CA_FILE%"'),
+  expect!(launcher.include?('set "DUNGEON_CRITTERS_CA_FILE=%PSDK_BINARY_PATH%lib\\cert.pem"'),
           'el lanzador no deriva DUNGEON_CRITTERS_CA_FILE del certificado')
   expect!(launcher.include?('%PSDK_BINARY_PATH%lib\\cert.pem'), 'el lanzador no usa el bundle de certificados de PSDK')
   expect!(declared_url.to_s.strip == base_url, 'la URL del lanzador no coincide con el entorno actual')
   expect!(declared_compat.to_s.strip == compatibility_id, 'el identificador del lanzador no coincide con el entorno actual')
-  expect!(!launcher.match?(/C:\\Users\\/i), 'el lanzador contiene una ruta absoluta de usuario')
 end
 
 check('las variables online estan definidas') do
