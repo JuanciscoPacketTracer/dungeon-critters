@@ -26,6 +26,20 @@ services:
         sync: false
       - key: RESEND_FROM_EMAIL
         sync: false
+      - key: MAILJET_API_KEY
+        sync: false
+      - key: MAILJET_API_SECRET
+        sync: false
+      - key: MAILJET_FROM_EMAIL
+        sync: false
+      - key: MAILJET_FROM_NAME
+        sync: false
+      - key: DUNGEON_CRITTERS_GAME_VERSION
+        sync: false
+      - key: DUNGEON_CRITTERS_PSDK_VERSION
+        sync: false
+      - key: DUNGEON_CRITTERS_COMPATIBILITY_ID
+        sync: false
       - key: PUBLIC_API_URL
         fromService:
           name: dungeon-critters-staging
