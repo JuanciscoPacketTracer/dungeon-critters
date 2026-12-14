@@ -5,7 +5,6 @@
     "message_frame",
     "volume",
     "battle_animation",
-    "screen_scale",
-    "auto_run"
+    "screen_scale"
   ]
 }

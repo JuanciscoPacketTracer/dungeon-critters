@@ -1,0 +1,413 @@
+diff --git a/render.yaml b/render.yaml
+index 712629a..0ecc5a8 100644
+--- a/render.yaml
++++ b/render.yaml
+@@ -26,6 +26,14 @@ services:
+         sync: false
+       - key: RESEND_FROM_EMAIL
+         sync: false
++      - key: MAILJET_API_KEY
++        sync: false
++      - key: MAILJET_API_SECRET
++        sync: false
++      - key: MAILJET_FROM_EMAIL
++        sync: false
++      - key: MAILJET_FROM_NAME
++        sync: false
+       - key: PUBLIC_API_URL
+         fromService:
+           name: dungeon-critters-staging
+diff --git a/server/README.md b/server/README.md
+index 57f1444..cd1b0de 100644
+--- a/server/README.md
++++ b/server/README.md
+@@ -6,10 +6,33 @@ debe usar credenciales de Supabase ni conectarse directamente a la base de datos
+ `GET /health` es público y devuelve solo `{"status":"ok"}` para la comprobación
+ de vida de Render; no comprueba la conexión a PostgreSQL ni la entrega de correo.
+ 
+-El despliegue requiere `DATABASE_URL`, `RESEND_API_KEY`, `RESEND_FROM_EMAIL` y,
+-opcionalmente, `PUBLIC_API_URL`. `RESEND_FROM_EMAIL` debe pertenecer a un dominio
+-verificado. Los secretos se configuran fuera del repositorio y no se escriben
+-en logs.
++El despliegue requiere `DATABASE_URL` y, para enviar el correo de verificación,
++una de estas dos configuraciones: `RESEND_API_KEY` y `RESEND_FROM_EMAIL` (con un
++dominio verificado en Resend) o `MAILJET_API_KEY`, `MAILJET_API_SECRET` y
++`MAILJET_FROM_EMAIL` (con una dirección remitente verificada en Mailjet).
++`PUBLIC_API_URL` es opcional y se usa para construir el enlace de verificación.
++Si Mailjet está configurado se usa primero; si no, Resend actúa como respaldo.
++Los secretos se configuran fuera del repositorio y no se escriben en logs.
++
++### Correo de verificación con Mailjet
++
++La API HTTPS de Mailjet permite validar una sola dirección remitente, sin
++registrar un dominio:
++
++1. Crear una cuenta gratuita en Mailjet y verificar la dirección remitente en
++   *Senders & Domains*. Debe ser una dirección cuyo buzón controle el operador.
++2. Crear una clave API (*API Key* y *Secret Key*, o una clave SMTP) con permiso
++   de envío.
++3. Configurar en Render `MAILJET_API_KEY`, `MAILJET_API_SECRET`,
++   `MAILJET_FROM_EMAIL` y, opcionalmente, `MAILJET_FROM_NAME`. No se escribe
++   ningún secreto en el repositorio ni en los logs.
++4. Redesplegar el backend y registrar una cuenta de prueba con otra dirección.
++   El registro devuelve `503 service_unavailable` si el proveedor rechaza el
++   envío; el alta se revierte y el error no se presenta como éxito.
++
++El plan gratuito de Mailjet tiene límites diarios y mensuales; si se agota, el
++registro devuelve `503` y no se crea la cuenta. La entrega depende de las
++políticas del proveedor y de la reputación del remitente.
+ 
+ `render.yaml` prepara el servicio Free de staging con Ruby 3.4.4, Puma y
+ despliegues automáticos desactivados. Requiere el grupo de entorno existente
+diff --git a/server/lib/dungeon_critters_server.rb b/server/lib/dungeon_critters_server.rb
+index 7a34530..9b4c68a 100644
+--- a/server/lib/dungeon_critters_server.rb
++++ b/server/lib/dungeon_critters_server.rb
+@@ -3,6 +3,7 @@
+ require 'digest'
+ require 'base64'
+ require 'json'
++require 'net/http'
+ require 'securerandom'
+ require 'time'
+ require 'uri'
+@@ -162,21 +163,44 @@ module DungeonCritters
+       end
+     end
+ 
++    module VerificationLink
++      module_function
++
++      def for_token(token)
++        base = ENV.fetch('PUBLIC_API_URL', 'http://localhost:9292')
++        "#{base}/v1/accounts/verify-email#token=#{URI.encode_www_form_component(token)}"
++      end
++
++      def html(token)
++        "<p><a href=\"#{for_token(token)}\">Verify email</a></p>"
++      end
++
++      def text(token)
++        "Verify your Dungeon Critters account: #{for_token(token)}"
++      end
++    end
++
+     class ResendMailer
++      SUBJECT = 'Verify your Dungeon Critters account'
++
+       def initialize(api_key: ENV['RESEND_API_KEY'], from: ENV['RESEND_FROM_EMAIL'], client: nil)
+         @api_key = api_key
+         @from = from
+         @client = client
+       end
+ 
++      def configured?
++        !@client.nil? || (!@api_key.to_s.strip.empty? && !@from.to_s.strip.empty?)
++      end
++
+       def send_verification(email:, token:)
+-        raise ConfigurationError, 'Resend is not configured' if @client.nil? && (@api_key.to_s.empty? || @from.to_s.empty?)
++        raise ConfigurationError, 'Resend is not configured' unless configured?
+ 
+         payload = {
+           from: @from,
+           to: [email],
+-          subject: 'Verify your Dungeon Critters account',
+-          html: "<p><a href=\"#{verification_url(token)}\">Verify email</a></p>"
++          subject: SUBJECT,
++          html: VerificationLink.html(token)
+         }
+         return @client.call(payload) if @client
+ 
+@@ -184,12 +208,109 @@ module DungeonCritters
+         Resend.api_key = @api_key
+         Resend::Emails.send(payload)
+       end
++    end
++
++    # Mailjet se usa por su API HTTPS: no depende de puertos SMTP ni de gemas
++    # adicionales. Requiere una direccion remitente verificada en Mailjet.
++    class MailjetMailer
++      SUBJECT = 'Verify your Dungeon Critters account'
++      DEFAULT_API_URL = 'https://api.mailjet.com/v3.1/send'
++
++      def initialize(api_key: ENV['MAILJET_API_KEY'], api_secret: ENV['MAILJET_API_SECRET'],
++                     from_email: ENV['MAILJET_FROM_EMAIL'], from_name: ENV['MAILJET_FROM_NAME'],
++                     api_url: DEFAULT_API_URL, http_client: nil)
++        @api_key = api_key
++        @api_secret = api_secret
++        @from_email = from_email
++        @from_name = from_name.to_s.strip.empty? ? 'Dungeon Critters' : from_name
++        @api_url = api_url
++        @http_client = http_client
++      end
++
++      def configured?
++        [@api_key, @api_secret, @from_email].all? { |value| !value.to_s.strip.empty? }
++      end
++
++      def send_verification(email:, token:)
++        raise ConfigurationError, 'Mailjet is not configured' unless configured?
++
++        response = deliver(build_request(email, token))
++        code = response.code.to_i
++        raise ConfigurationError, "Mailjet rejected the message (HTTP #{code})" unless code.between?(200, 299)
++
++        { 'provider' => 'mailjet', 'status' => code }
++      end
+ 
+       private
+ 
+-      def verification_url(token)
+-        base = ENV.fetch('PUBLIC_API_URL', 'http://localhost:9292')
+-        "#{base}/v1/accounts/verify-email#token=#{URI.encode_www_form_component(token)}"
++      def build_request(email, token)
++        uri = URI.parse(@api_url)
++        request = Net::HTTP::Post.new(uri.request_uri)
++        request.basic_auth(@api_key, @api_secret)
++        request['Accept'] = 'application/json'
++        request['Content-Type'] = 'application/json'
++        request.body = JSON.generate(
++          'Messages' => [{
++            'From' => { 'Email' => @from_email, 'Name' => @from_name },
++            'To' => [{ 'Email' => email }],
++            'Subject' => SUBJECT,
++            'HTMLPart' => VerificationLink.html(token),
++            'TextPart' => VerificationLink.text(token)
++          }]
++        )
++        request
++      end
++
++      def deliver(request)
++        return @http_client.call(request) if @http_client
++
++        uri = URI.parse(@api_url)
++        Net::HTTP.start(
++          uri.host, uri.port,
++          use_ssl: uri.scheme == 'https',
++          open_timeout: 10, read_timeout: 15
++        ) { |http| http.request(request) }
++      end
++    end
++
++    # Elige Mailjet si esta configurado; si no, mantiene Resend como respaldo.
++    class VerificationMailer
++      def initialize(provider: nil, resend: nil, mailjet: nil)
++        @resend = resend || ResendMailer.new
++        @mailjet = mailjet || MailjetMailer.new
++        @provider = provider
++      end
++
++      def send_verification(email:, token:)
++        mailer_for.send_verification(email: email, token: token)
++      rescue ConfigurationError
++        raise
++      rescue StandardError => error
++        raise ConfigurationError, "verification mail delivery failed (#{error.class})"
++      end
++
++      private
++
++      def mailer_for
++        case @provider
++        when :mailjet
++          configured!(@mailjet, 'Mailjet')
++        when :resend
++          configured!(@resend, 'Resend')
++        when nil
++          return @mailjet if @mailjet.configured?
++          return @resend if @resend.configured?
++
++          raise ConfigurationError, 'verification mail is not configured'
++        else
++          raise ConfigurationError, 'unsupported verification mail provider'
++        end
++      end
++
++      def configured!(mailer, name)
++        raise ConfigurationError, "#{name} is not configured" unless mailer.configured?
++
++        mailer
+       end
+     end
+ 
+@@ -333,7 +454,7 @@ module DungeonCritters
+                    PostgresStore.new(ENV['DATABASE_URL'])
+                  end
+         hasher = PasswordHasher.new
+-        @accounts = account_service || AccountService.new(store: @store, hasher: hasher, mailer: ResendMailer.new)
++        @accounts = account_service || AccountService.new(store: @store, hasher: hasher, mailer: VerificationMailer.new)
+         @sessions = session_service || SessionService.new(store: @store, hasher: hasher)
+       end
+ 
+diff --git a/test/server_verification_mailer_test.rb b/test/server_verification_mailer_test.rb
+new file mode 100644
+index 0000000..573f393
+--- /dev/null
++++ b/test/server_verification_mailer_test.rb
+@@ -0,0 +1,164 @@
++# frozen_string_literal: true
++
++require 'minitest/autorun'
++require 'json'
++require 'stringio'
++require_relative '../server/lib/dungeon_critters_server'
++
++class ServerVerificationMailerTest < Minitest::Test
++  FakeResponse = Struct.new(:code)
++
++  class FakeHttp
++    attr_reader :requests
++
++    def initialize(code: '200')
++      @code = code
++      @requests = []
++    end
++
++    def call(request)
++      @requests << request
++      FakeResponse.new(@code)
++    end
++  end
++
++  class FakeProvider
++    attr_reader :messages
++
++    def initialize(configured: true, error: nil)
++      @configured = configured
++      @error = error
++      @messages = []
++    end
++
++    def configured?
++      @configured
++    end
++
++    def send_verification(email:, token:)
++      raise @error if @error
++
++      @messages << { email: email, token: token }
++    end
++  end
++
++  def test_mailjet_posts_verification_with_basic_auth_and_link
++    http = FakeHttp.new
++    mailer = DungeonCritters::Server::MailjetMailer.new(
++      api_key: 'key', api_secret: 'secret', from_email: 'noreply@example.test',
++      from_name: 'Dungeon Critters', http_client: http
++    )
++
++    result = mailer.send_verification(email: 'player@example.test', token: 'token-123')
++
++    request = http.requests.fetch(0)
++    assert_equal '/v3.1/send', request.path
++    assert_equal "Basic #{Base64.strict_encode64('key:secret')}", request['Authorization']
++    assert_equal 'application/json', request['Content-Type']
++    message = JSON.parse(request.body).fetch('Messages').fetch(0)
++    assert_equal 'noreply@example.test', message.fetch('From').fetch('Email')
++    assert_equal 'player@example.test', message.fetch('To').fetch(0).fetch('Email')
++    assert_includes message.fetch('HTMLPart'), '/v1/accounts/verify-email#token=token-123'
++    assert_equal({ 'provider' => 'mailjet', 'status' => 200 }, result)
++  end
++
++  def test_mailjet_reports_http_failures_as_configuration_errors
++    http = FakeHttp.new(code: '403')
++    mailer = DungeonCritters::Server::MailjetMailer.new(
++      api_key: 'key', api_secret: 'secret', from_email: 'noreply@example.test', http_client: http
++    )
++
++    error = assert_raises(DungeonCritters::Server::ConfigurationError) do
++      mailer.send_verification(email: 'player@example.test', token: 'token-123')
++    end
++    assert_match(/HTTP 403/, error.message)
++  end
++
++  def test_mailjet_requires_every_setting
++    refute DungeonCritters::Server::MailjetMailer.new(
++      api_key: '', api_secret: 'secret', from_email: 'noreply@example.test'
++    ).configured?
++    refute DungeonCritters::Server::MailjetMailer.new(
++      api_key: 'key', api_secret: '', from_email: 'noreply@example.test'
++    ).configured?
++    refute DungeonCritters::Server::MailjetMailer.new(
++      api_key: 'key', api_secret: 'secret', from_email: ''
++    ).configured?
++    assert DungeonCritters::Server::MailjetMailer.new(
++      api_key: 'key', api_secret: 'secret', from_email: 'noreply@example.test'
++    ).configured?
++  end
++
++  def test_verification_mailer_prefers_mailjet_and_falls_back_to_resend
++    mailjet = FakeProvider.new
++    resend = FakeProvider.new
++    DungeonCritters::Server::VerificationMailer.new(resend: resend, mailjet: mailjet)
++                                           .send_verification(email: 'player@example.test', token: 'token')
++    assert_equal [{ email: 'player@example.test', token: 'token' }], mailjet.messages
++    assert_empty resend.messages
++
++    mailjet = FakeProvider.new(configured: false)
++    resend = FakeProvider.new
++    DungeonCritters::Server::VerificationMailer.new(resend: resend, mailjet: mailjet)
++                                           .send_verification(email: 'player@example.test', token: 'token')
++    assert_equal 1, resend.messages.length
++  end
++
++  def test_verification_mailer_raises_when_no_provider_is_configured
++    mailer = DungeonCritters::Server::VerificationMailer.new(
++      resend: FakeProvider.new(configured: false), mailjet: FakeProvider.new(configured: false)
++    )
++
++    error = assert_raises(DungeonCritters::Server::ConfigurationError) do
++      mailer.send_verification(email: 'player@example.test', token: 'token')
++    end
++    assert_match(/not configured/, error.message)
++  end
++
++  def test_verification_mailer_wraps_unexpected_delivery_errors
++    provider = FakeProvider.new(error: RuntimeError.new('delivery unavailable'))
++    mailer = DungeonCritters::Server::VerificationMailer.new(
++      resend: provider, mailjet: FakeProvider.new(configured: false)
++    )
++
++    error = assert_raises(DungeonCritters::Server::ConfigurationError) do
++      mailer.send_verification(email: 'player@example.test', token: 'token')
++    end
++    assert_match(/verification mail delivery failed \(RuntimeError\)/, error.message)
++  end
++
++  def test_registration_returns_503_and_rolls_back_when_mail_delivery_fails
++    store = DungeonCritters::Server::InMemoryStore.new
++    hasher = Class.new do
++      def digest(password)
++        "digest:#{password}"
++      end
++
++      def verify(password, digest)
++        digest == "digest:#{password}"
++      end
++    end.new
++    provider = FakeProvider.new(error: RuntimeError.new('delivery unavailable'))
++    mailer = DungeonCritters::Server::VerificationMailer.new(
++      resend: provider, mailjet: FakeProvider.new(configured: false)
++    )
++    clock = -> { Time.utc(2026, 1, 1) }
++    accounts = DungeonCritters::Server::AccountService.new(store: store, hasher: hasher, mailer: mailer, clock: clock)
++    sessions = DungeonCritters::Server::SessionService.new(store: store, hasher: hasher, clock: clock)
++    app = DungeonCritters::Server::App.new(account_service: accounts, session_service: sessions)
++    body = JSON.generate('email' => 'new@example.test', 'password' => 'a secure password')
++
++    status, headers, chunks = app.call(
++      'REQUEST_METHOD' => 'POST',
++      'PATH_INFO' => '/v1/accounts',
++      'CONTENT_LENGTH' => body.bytesize.to_s,
++      'rack.input' => StringIO.new(body)
++    )
++
++    assert_equal 503, status
++    assert_equal 'application/problem+json', headers['Content-Type']
++    assert_equal 'service_unavailable', JSON.parse(chunks.join).fetch('code')
++    assert_empty store.users
++    assert_empty store.verifications
++  end
++end

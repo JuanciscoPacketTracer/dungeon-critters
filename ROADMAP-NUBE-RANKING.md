@@ -1,592 +1,265 @@
-# Roadmap activo: saves binarios y ranking declarado por el cliente
+# Roadmap: nube y ranking
 
-Estado: enfoque elegido por el usuario el 6 de diciembre de 2026. Este
-documento es la guía activa de implementación. El enfoque previo de JSON
-estructurado se conserva en
-[`docs/archive/ROADMAP-NUBE-RANKING-ESTRUCTURADO-ANTERIOR.md`](docs/archive/ROADMAP-NUBE-RANKING-ESTRUCTURADO-ANTERIOR.md);
-consúltalo solo si se reconsidera el enfoque.
+Guía de trabajo activa. Los requisitos y dependencias oficiales están en
+#9 y sus issues; consultar su estado y comentarios antes de cerrar trabajo.
+El diseño anterior de saves estructurados está archivado y no es el contrato
+vigente.
 
-La evidencia de staging/worktrees del archivo histórico no es evidencia del
-estado actual. Antes de ejecutar un hito, consultar en GitHub los issues
-vigentes, comentarios, relaciones y decisiones de #2, #8, #9, #16, #23–#45.
-La especificación activa #9 y los tickets #34, #35, #37 y #41 ya describen
-saves opacos y score declarado; #8 conserva la decisión anterior como
-historial, #36 está supersedido/cerrado y #43 sigue abierto como gate humano
-diferido. Verificar cuerpos y dependencias antes de cerrar cualquier issue.
+## Objetivos y estado
 
-## Resultado y alcance
-
-El plan conserva los tres objetivos originales. La subida y el ranking pueden
-completarse en esta entrega; la restauración remota sigue condicionada por el
-gate humano de #43:
-
-1. **Guardar:** crear una copia remota privada, por cuenta y ranura, del
-   archivo nativo de guardado local confirmado.
-2. **Cargar:** consultar historial y ramas; restaurar una versión remota solo
-   después de validar el flujo en un segundo Windows mediante #43. Hasta
-   entonces, descarga y restauración están fuera de aceptación.
-3. **Ranking:** enviar con una versión el `client_score` declarado por el
-   cliente y mostrar desde el juego la clasificación casual derivada de esos
-   valores.
-
-El juego sigue siendo local-first. Una caída de red nunca impide guardar o
-continuar localmente. Cuenta y sesiones conservan las decisiones de
-autenticación existentes. El servidor no interpreta el archivo de partida.
-
-### Decisiones del nuevo enfoque
-
-- **Save opaco:** subir y almacenar los bytes nativos exactos; el servidor
-  nunca llama `Marshal.load`, construye objetos PSDK ni inspecciona el save.
-- **Staging:** el usuario aprobó crear un esquema nuevo aislado en el proyecto
-  de Supabase existente. El usuario confirmó después que ese proyecto es de
-  producción y autorizó trabajar en él: preservar intactas las tablas y datos
-  anteriores y usar exclusivamente un esquema aislado para las pruebas. Las
-  cuentas y ranuras de prueba empiezan vacías. El usuario indicó que no desea
-  preparar una copia previa porque las partidas actuales no son importantes;
-  esto no satisface el requisito de ensayo de backup y restauración de #16.
-- **Health:** el usuario aprobó `GET /health` público con respuesta mínima para
-  Render. Es una comprobación de vida del proceso, no de PostgreSQL ni correo.
-- **Restore diferido:** el usuario acepta el riesgo técnico de confiar en
-  `Marshal` remoto para reconsiderarlo en el futuro, pero no hay un segundo
-  Windows disponible. La restauración permanece desactivada y no es un
-  criterio de aceptación de esta entrega.
-- **Ranking declarado:** el cliente envía medallas, especies capturadas y
-  tiempo de juego. El servidor comprueba tipos y límites básicos, pero no
-  verifica que describan el progreso real. Los resultados pueden falsificarse;
-  el ranking es casual, no antitrampas.
-- **Versionado:** conservar `save versions` inmutables, `parent_version_id`,
-  idempotencia, ramas de conflicto, historial y mejor resultado histórico.
-  Las ramas de conflicto se retienen indefinidamente por decisión expresa;
-  documentar el crecimiento de almacenamiento y no introducir borrado
-  automático.
-- **Aislamiento:** cada archivo es privado del propietario del `cloud slot`.
-  No se ofrece compartir, importar archivos de otros usuarios ni descargar
-  blobs en endpoints públicos.
-
-La aceptación del riesgo se limita a deserializar el archivo elegido por el
-usuario y a aceptar puntuaciones no verificadas. No autoriza debilitar TLS,
-autenticación, aislamiento entre cuentas, manejo de secretos, integridad de
-transporte, respaldo o protección contra pérdida accidental. Una copia de
-respaldo puede recuperar los bytes del slot, pero no revierte efectos externos
-si un `Marshal` malicioso ejecuta código.
-
-## Estado actual de implementación
-
-El worktree contiene API, cliente, cola, pantallas de cuenta/nube y ranking,
-además de un hub en título, accesos directos desde pausa y una acción para
-avanzar desde una rama local en conflicto. Esto no equivale a despliegue ni a
-aceptación humana:
-
-- **Acceso desde título:** se sustituyó el atajo X por la opción seleccionable
-  `Cuenta y nube`, con navegación y confirmación del menú original. Las
-  pruebas headless cubren teclado y ratón. La primera prueba gráfica detectó
-  que la pantalla usaba `SpriteStack` fuera del espacio de nombres de PSDK;
-  se corrigió a `UI::SpriteStack` también en historial y ranking; el usuario
-  confirmó que puede abrirlos. La cuenta y el perfil
-  usan `Input.get_text` de PSDK sin llamar a una API de teclado inexistente.
-  La prueba gráfica de cuenta detectó además que Shift activaba controles del
-  juego y que la ventana recortaba texto; se corrigieron los controles de
-  escritura y las dimensiones, y F2 cambia entre registro e inicio de sesión.
-  La siguiente prueba confirmó registro, correo e inicio de sesión, pero
-  mostró superposición de mensajes y que Enter no guardaba el alias. Se
-  corrigieron ambos problemas; el usuario confirmó que puede guardar el alias
-  y verlo al volver a abrir el perfil.
-- **API/migración:** `server/config.ru` monta la API opaca sobre la API de
-  cuentas. Hay endpoints de perfil privado, slots, versiones, descarga y
-  ranking, más una migración PostgreSQL. La retención de accepted versions
-  (últimas diez y máximo 90 días, sin borrar la vigente) está codificada en la
-  transacción; el orden de retención da prioridad explícita a la versión
-  vigente para evitar exceder diez elementos cuando coinciden timestamps. Las
-  pruebas cubren el repositorio en memoria y PostgreSQL 19.0 local en Windows.
-  Ambas migraciones se ejecutaron en esquemas aislados; se verificaron bytes,
-  idempotencia concurrente, subidas divergentes concurrentes, aislamiento de
-  cuentas, paginación, retención, mejor histórico y rollback ante fallo tardío.
-  Esto no valida carga sostenida ni el flujo completo en staging.
-  Las conflict branches permanecen sin caducidad por decisión aprobada; medir
-  y vigilar el crecimiento antes de producción.
-- **Subida:** el guardado local confirmado captura los bytes, calcula SHA-256
-  y conserva una cola JSON atómica en `%APPDATA%\Dungeon Critters`. La cola no
-  guarda tokens, conserva ID/padre al reintentar, limita los reintentos
-  automáticos y persiste el vínculo de cada ranura con su primera cuenta. Un
-  cambio de cuenta detiene la subida en vez de reasignar la ranura.
-  `DUNGEON_CRITTERS_COMPATIBILITY_ID` debe configurarse explícitamente; si
-  falta, la nube permanece desactivada y el guardado local continúa. La escena
-  de nube muestra estado por ranura y ofrece resolución explícita desde la
-  rama local; la escena de cuenta ofrece reintento manual. Una rama local en
-  conflicto crea una nueva subida con otro `upload_id` contra el padre vigente;
-  el juego conserva la rama remota original. No se ha probado aún con sesiones
-  reales ni fallos de red en PSDK.
-- **Historial/restauración:** existe una pantalla autenticada de historial y
-  selección. La descarga/restauración sigue desactivada y fuera de aceptación;
-  #43 requiere una prueba humana en un segundo Windows. La resolución actual
-  crea una nueva subida local contra el padre remoto vigente, conserva las
-  ramas remotas y vuelve a pausar si el padre cambia de nuevo. Falta probar
-  estos flujos en runtime gráfico.
-- **Ranking:** API y pantalla paginada no bloqueante tienen pruebas enfocadas.
-  Hay una escena autenticada para establecer el alias desde pausa y un hub de
-  título que abre el ranking público; el menú de pausa conserva su acceso
-  directo. La API y la UI usan `is_self` para destacar la fila propia sin
-  exponer IDs; solo usuarios con alias participan. El usuario confirmó que la
-  pantalla abre y se muestra vacía; la
-  consulta pública de staging devolvió cero entradas.
-- **Criterios canónicos:** #9 y los tickets operativos fueron alineados al
-  contrato opaco/declarado; #36 se cerró como supersedido y se retiraron sus
-  dependencias obsoletas de #37 y #41. #43 sigue abierto y no se declara
-  satisfecho.
-- **Arranque de cuentas:** se reprodujo y corrigió el `NameError` al construir
-  la API con PostgreSQL: `PostgresStore` estaba dentro de `InMemoryStore`.
-  También se corrigieron la consulta de columnas de sesión y el argumento de
-  la ruta de sesión actual. Las operaciones recargan el estado bajo bloqueo
-  transaccional; pruebas reales cubren registro/verificación con correo
-  simulado, sesiones entre instancias, renovación concurrente, revocación y
-  límite de cinco sesiones. El usuario recibió el correo real, verificó la
-  cuenta e inició sesión; la pantalla había informado que no se confirmó el
-  registro, por lo que la respuesta de esa solicitud sigue sin aclararse.
-- **Servicios:** PostgreSQL 19.0 local está accesible en `127.0.0.1:5433`,
-  con la base de prueba `dungeon_critters_test`. El usuario aplicó ambas
-  migraciones y confirmó las ocho tablas; las pruebas automatizadas usan
-  esquemas temporales y no modifican esas tablas de `public`. Supabase MCP
-  respondió a consultas de estructura: `public` contiene tablas y datos del
-  esquema anterior, incompatible con las migraciones locales. No aplicar
-  `001`/`002` encima de ese esquema. El usuario aprobó aislar el esquema nuevo
-  con cuentas de prueba nuevas dentro del proyecto de producción. Las herramientas
-  disponibles no incluyen `apply_migration`. Se preparó
-  `tools/prepare_isolated_staging_sql.rb` para generar la creación transaccional
-  del esquema y sus tablas sin modificar `public`; el usuario la ejecutó en
-  Supabase. La inspección remota confirmó ocho tablas vacías y ausencia de
-  permisos para `anon`, `authenticated` y `service_role`. El usuario aplicó
-  `tools/prepare_isolated_role_sql.rb`: se confirmó RLS y la política del
-  backend en las ocho tablas, permisos CRUD del rol limitado sin TRUNCATE y
-  ausencia de permisos CRUD de ese rol en las tablas de `public`. La política
-  permite al backend acceder a todas las filas; la API separa las cuentas.
-  El usuario configuró la contraseña fuera del chat y confirmó mediante `psql`
-  que el rol se conecta y usa el esquema aislado. La prueba siguió la guía con
-  `sslmode=verify-full` y certificado descargado. Se preparó
-  `render.yaml` con Puma, Ruby 3.4.4, variables externas, TLS verificado y
-  despliegue automático apagado; depende de un grupo de entorno con el
-  certificado público de Supabase configurado por el usuario en Render.
-  El usuario desplegó el commit `9fffcec`; `GET /health` devolvió
-  `{"status":"ok"}` y `GET /v1/leaderboard` devolvió una lista vacía desde
-  PostgreSQL. Ruby PSDK con un bundle público de CA verificó HTTPS hacia Render
-  y recibió un 401 esperado al intentar iniciar sesión con credenciales falsas.
-  Se corrigieron dos incompatibilidades del cliente: la respuesta real de
-  `Net::HTTP` usa `code`, no `status`, y el servidor entrega el vencimiento
-  como `expires_at`. Hay regresiones locales para ambos casos.
-  El usuario confirmó correo, verificación e inicio de sesión en el juego;
-  confirmó también que el alias persiste y que el ranking abre vacío. Falta
-  verificar subida y ranking con resultados, una instalación de prueba y un
-  segundo Windows.
-- **Verificación local actual:** `bundle exec ruby test/run.rb`, con
-  `TEST_DATABASE_URL` configurada, pasó con 149 pruebas y 1006 assertions, sin
-  fallos, errores ni skips. Sin PostgreSQL, la suite anterior pasó con 113
-  pruebas y 817 assertions. `ruby -c` del runtime PSDK pasó anteriormente para
-  seis scripts y el servidor; la sintaxis del nuevo test y `git diff --check`
-  también pasaron.
-  La suite incluye las pruebas PostgreSQL y las nuevas regresiones de arranque
-  y sesiones de cuentas. El comando opt-in y sus límites están en
-  [`server/README.md`](server/README.md#pruebas-postgresql-locales).
-  Esto no valida UI gráfica, guardados con datos reales, TLS ni restauración
-  en otro Windows.
-
-## Contrato de datos propuesto
-
-La API actual aprobada usa JSON UTF-8. Para conservar un solo request JSON y
-evitar multipart, el contrato adoptado usa Base64 del archivo nativo dentro de
-un envelope JSON. Base64 añade aproximadamente un tercio al tráfico, pero las
-partidas históricamente medidas son de 26–38 KB. PostgreSQL guarda los bytes
-decodificados, no la cadena Base64. El límite inicial del código es 256 KiB y
-debe reconciliarse con tamaños reales antes de desplegar.
-
-Ejemplo orientativo para `POST /v1/saves/{slot}/versions`:
-
-```json
-{
-  "upload_id": "opaque-id",
-  "parent_version_id": "opaque-id-or-null",
-  "game_version": "build-version",
-  "psdk_version": "runtime-version",
-  "compatibility_id": "build-and-plugin-fingerprint",
-  "payload_base64": "base64-of-exact-local-save-bytes",
-  "payload_sha256": "sha256-of-decoded-save-bytes",
-  "client_score": {
-    "medals": 0,
-    "species_caught": 0,
-    "play_time_seconds": 0
-  }
-}
-```
-
-Este shape implementa localmente el enfoque elegido, pero sigue siendo un
-cambio contractual pendiente en GitHub. Requisitos:
-
-- Mantener los recursos de #8: `GET /v1/saves`,
-  `GET /v1/saves/{slot}/versions`, `GET /v1/saves/{slot}/versions/{version_id}`,
-  `POST /v1/saves/{slot}/versions` y `GET /v1/leaderboard`. Las rutas de cuenta,
-  sesión y perfil siguen su contrato aprobado.
-- El servidor autentica la cuenta desde la sesión; ignora cualquier `account_id`
-  que pudiera enviar el cliente. La ranura identifica el `cloud slot` dentro
-  de esa cuenta.
-- El servidor decodifica Base64 estrictamente, aplica límites tanto al cuerpo
-  recibido como a los bytes decodificados y recalcula SHA-256 sobre los bytes
-  exactos que almacenará. El hash detecta corrupción, no prueba que el contenido
-  o el puntaje sean honestos.
-- `upload_id` permanece idéntico al reintentar la misma operación; repetirlo
-  con contenido distinto produce un error explícito. `parent_version_id`
-  permite detectar escrituras concurrentes.
-- `game_version`, `psdk_version` y `compatibility_id` sirven para impedir una
-  restauración accidental en una instalación no compatible. Definir cómo se
-  construye y compara `compatibility_id` con el build y plugins distribuidos.
-  Son declaraciones del cliente, no prueba de autenticidad; no paran a un
-  cliente malicioso.
-- La respuesta de aceptación/conflicto, errores `application/problem+json`,
-  paginación opaca e identificadores siguen las convenciones aprobadas de #8,
-  salvo los cambios necesarios para payload y ranking. #9 es la fuente
-  canónica vigente para el contrato.
-- La descarga autenticada devuelve los bytes exactos y sus metadatos. El
-  historial y el ranking públicos jamás devuelven el blob. La respuesta del
-  ranking incluye `is_self` como booleano de visualización; solo una sesión
-  verificada puede marcar su propia fila y nunca se devuelve `user_id`.
-
-## Modelo de persistencia
-
-Mantener el modelo pequeño y sin parsear objetos del juego:
-
-- **`cloud_slot`:** propiedad de una cuenta, número de ranura local, versión
-  vigente y metadatos de concurrencia. Una ranura local se asocia a un único
-  cloud slot de la cuenta.
-- **`save_version`:** ID opaco, padre, estado inmutable (`accepted` o
-  `conflict`), bytes `BYTEA`, SHA-256, tamaño, versiones de juego/runtime,
-  compatibility ID, score declarado, fecha de aceptación y `upload_id`.
-  `cloud_slot.current_version_id` apunta a la versión vigente.
-- **`leaderboard_entry`:** una fila pública por cuenta que apunta al mejor
-  resultado histórico de las versiones aceptadas. El alias viene del perfil;
-  la fecha de recepción la pone el servidor. No guardar correo, ranura ni
-  bytes de la partida en la proyección pública.
-- **Idempotencia:** guardar la huella de request ligada a cuenta, ruta y
-  `upload_id`, de modo que retries reproduzcan el resultado original y una
-  reutilización distinta se rechace.
-
-Guardar una versión, actualizar la versión vigente o registrar una rama,
-guardar idempotencia y comparar/actualizar el mejor resultado histórico debe
-ser transaccional. Conflictos no cambian la versión vigente ni la entrada de
-ranking. La resolución explícita crea una versión nueva; no fusiona blobs.
-Aplicar la política actual de retener las últimas diez versiones aceptadas
-durante 90 días por ranura; conservar las ramas de conflicto
-indefinidamente según decisión explícita. El `parent_version_id` es una
-referencia de procedencia, no una FK:
-una versión padre puede expirar mientras su ID se conserva en una versión más
-nueva. Las ramas de conflicto aún no caducan y pueden crecer sin límite. El
-borrado de cuenta elimina también archivos y entradas de ranking
-según el plazo aprobado; documentar cuándo expiran las copias de backup.
-
-Al migrar una implementación JSON existente, inspeccionar primero tablas,
-migraciones y datos. Añadir la representación binaria de forma reversible;
-no interpretar, convertir ni eliminar versiones JSON existentes
-automáticamente. Mantener cualquier ruta legacy solo si tiene consumidores
-vigentes y retirarla después de comprobarlo.
-
-Con el tamaño observado, diez saves binarios representan aproximadamente
-260–380 KB por ranura antes de índices y copias. `BYTEA` en Supabase PostgreSQL
-es suficiente para la v1; no introducir Supabase Storage ni otro object store
-sin evidencia de que los límites, costes o retención lo requieran. Medir bytes
-reales y crecimiento antes de producción.
-
-## Flujos de información
-
-### Subida
-
-```text
-Guardado local confirmado
-  -> leer los bytes exactos del archivo local
-  -> guardar pending snapshot (bytes + score + metadata + upload_id + parent)
-  -> HTTPS verificado y sesión del usuario
-  -> API: autorizar dueño del cloud slot, decodificar Base64, validar hash/tamaño
-  -> transacción PostgreSQL: idempotencia + versión/conflicto + mejor score
-  -> confirmación explícita de la API
-  -> retirar solo ese pending snapshot y mostrar estado actualizado
-```
-
-El juego persiste localmente primero. Una operación incierta reintenta los
-mismos bytes, score, `upload_id` y padre. Un nuevo guardado puede reemplazar
-solo un pending snapshot aún no enviado de la misma ranura; nunca debe borrar
-una operación en vuelo o en conflicto. La cola vive en almacenamiento privado
-del usuario Windows, no contiene tokens y usa escritura atómica. DPAPI protege
-tokens de sesión, no es necesario para los bytes de save.
-
-### Historial y restauración futura
-
-```text
-UI autenticada -> listar versiones del cloud slot propio
-  -> elegir versión -> API comprueba propiedad -> descargar envelope/bytes
-  -> validar hash, tamaño y compatibility_id localmente
-  -> escribir una copia aislada / nueva ranura recuperable
-  -> confirmación humana -> cargador nativo del PSDK
-  -> éxito: conservar copia y registrar resultado
-     fallo: restaurar la partida previa y mostrar error accionable
-```
-
-Este flujo no forma parte de la aceptación actual: mantener la descarga y
-restauración remota apagadas hasta el gate humano de #43. La restauración nunca
-sustituye silenciosamente la partida actual. La
-instalación destino debe coincidir con `compatibility_id`; no se migra ni
-convierte automáticamente entre builds. Un hash válido no valida la
-seguridad del contenido. La restauración de backup puede restaurar el archivo
-del slot, pero no deshacer posibles efectos externos del código ejecutado.
-El usuario acepta el riesgo técnico de `Marshal` remoto para una futura
-reconsideración, pero no hay un segundo Windows disponible.
-
-### Ranking
-
-```text
-POST de save version incluye client_score
-  -> solo versión aceptada participa
-  -> transacción actualiza best historical result por cuenta
-GET /leaderboard (público; Authorization opcional)
-  -> API pagina alias + posición + medallas + capturas + tiempo + fecha + is_self
-```
-
-El orden se mantiene como decisión vigente: medallas descendentes, especies
-capturadas descendentes, tiempo ascendente; desempate por fecha de aceptación
-y después ID de cuenta. Para la misma marca de una cuenta se conserva la
-primera aceptada. Las ramas de conflicto y las cargas rechazadas no participan.
-Las cifras se llaman declaradas/no verificadas en la documentación y la UI;
-no prometer legitimidad. `is_self` es falso para visitantes sin una sesión
-verificada y solo marca la propia fila para quien consulta autenticado; no
-expone identificadores de cuenta.
-
-## Servicios: qué permanece y qué cambia
-
-| Servicio | ¿Se necesita? | Trabajo para este enfoque |
+| Objetivo | Estado | Falta para aceptarlo |
 | --- | --- | --- |
-| **Supabase PostgreSQL** | Sí, como base relacional de cuentas, sesiones, perfiles, cloud slots, versiones binarias, idempotencia y leaderboard. | Añadir migración para bytes `BYTEA`, metadatos/compatibilidad, scores declarados y restricciones/índices. El juego solo habla con la API Ruby; credenciales PostgreSQL nunca llegan al cliente. Verificar Data API privada, rol de aplicación, autorización por propietario, TLS, backups y restauración temporal antes de usar staging. No duplicar el blob en Supabase Storage. |
-| **Resend** | Sí mientras sigan registro/verificación y recuperación por correo de #23/#24. No participa en upload/download/ranking. | Conservar el worker/outbox si el flujo existente lo necesita. Verificar dominio y remitente antes de enviar a testers arbitrarios. `RESEND_API_KEY` y `RESEND_FROM_EMAIL` son configuración del servidor; valores solo en secrets del proveedor, nunca en repo/logs/chat. |
-| **Heroku** | No es requisito técnico. Es una opción de hosting; la decisión operativa #16 aprobó Render Free. | Usar un único staging/producción conforme a #16; por defecto, Render. La evidencia histórica de Heroku no demuestra que siga operativo ni autoriza costes, migraciones o envío de datos. Antes de migrar o apagar, verificar propietario, datos, releases, facturación y autorización. No mantener dos entornos activos por accidente. |
-| **Render** | Sí para cumplir el destino aprobado por #16, salvo que el responsable apruebe otro proveedor. | Desplegar la API Ruby y el worker de correo requerido; comprobar persistencia externa (PostgreSQL), variables secretas, límites de request, health check, logs y proceso de recuperación. No depender del filesystem efímero para saves pendientes o base de datos. |
-| **Object storage** | No para la v1. | Reconsiderar solo con mediciones de volumen, límites de PostgreSQL, costes o política de retención que justifiquen la complejidad adicional. |
+| Subir partidas privadas | Cliente, API, cola e interfaces implementados y probados localmente. El usuario vio una entrada de ranking tras guardar. | Desplegar la versión actual y comprobar con una partida de prueba los bytes/hash, estados, reinicios, reintentos, cuentas y conflictos en el juego. |
+| Restaurar desde nube | Reemplazo probado en la copia aislada de staging, incluida la carga sin reiniciar; el usuario autorizó la activación anticipada solo allí. | Completar pruebas de errores y recuperación; la prueba en otro Windows #43 sigue pendiente. |
+| Ranking casual | API y pantalla implementadas; el usuario observó una entrada real. | Validar en el juego paginación, estados vacío/error, visitantes y fila propia; completar la aceptación operativa. |
 
-### Claves, tokens y configuración
+El juego es local-first: guardar y jugar localmente no dependen de la nube.
+No se declara completado un objetivo por tener código o tests headless.
 
-- `Authorization: Bearer` identifica una sesión; nunca se persiste dentro del
-  save ni se registra. El cliente conserva tokens según la decisión existente
-  (DPAPI bajo el usuario Windows).
-- `upload_id`, `parent_version_id`, `payload_sha256` y `compatibility_id` son
-  identificadores/metadatos, no secretos. No aceptar `account_id` del cliente
-  como autoridad.
-- `DATABASE_URL`, secretos de tokens/verificación y configuración de Resend
-  son secretos del backend. Los nombres exactos se confirman en el código y
-  proveedor elegidos; este roadmap no almacena valores.
-- El save puede estar XOR-obfuscado por la configuración local. No tratar eso
-  como cifrado; el servidor almacena los bytes tal como los produce el juego.
-  No transmitir `saveKey` ni claves privadas en el envelope.
-- No guardar tokens de sesión, correo ni datos secretos en el save pendiente,
-  `client_score`, logs, entrada pública o respuesta del ranking.
-- HTTPS valida CA y hostname. No usar `VERIFY_NONE`. Hash, Base64 y TLS cubren
-  corrupción/transporte, no manipulación del score ni seguridad del `Marshal`.
+## Decisiones vigentes
 
-## Cambios por componente
+- El cliente sube los bytes exactos del save confirmado mediante Base64 y
+  SHA-256; el servidor valida el envelope, límites, propiedad y compatibilidad,
+  pero nunca deserializa `Marshal`.
+- El cliente declara medallas, especies capturadas y tiempo. El ranking es
+  casual y manipulable; el servidor no verifica el progreso.
+- Cada ranura local está ligada a una cuenta y a un único cloud slot. Las
+  versiones son inmutables; `upload_id` y padre permiten reintento idempotente
+  y detección de conflictos. Una rama divergente no sustituye la vigente.
+- Conservar las últimas diez versiones aceptadas durante 90 días sin borrar
+  la vigente; las ramas de conflicto se conservan indefinidamente y pueden
+  aumentar el almacenamiento. El ranking conserva el mejor resultado
+  histórico de versiones aceptadas.
+- El usuario autorizó activar restore anticipadamente solo en staging, antes
+  de #43. Una partida `Marshal` manipulada puede ejecutar código Ruby al
+  cargarla; hash, TLS y copia local no eliminan ese riesgo. El flag permanece
+  desactivado por defecto y solo admite la URL exacta de staging.
+- Mantener TLS verificado, autorización por cuenta, protección DPAPI de
+  sesiones, límites explícitos y secretos fuera del juego, repo y logs.
+  No debilitar estas garantías ni arriesgar partidas para acelerar la entrega.
+- #36 está supersedido; #43 continúa abierto y diferido. #38, #44 y #45 se
+  alinearon con #9. No cerrar issues sin autorización.
 
-- **Cliente PSDK:** capturar los bytes del archivo guardado confirmado en vez
-  de reconstruir JSON por adaptadores. La cola pending conserva bytes y envelope
-  exactos. Reutilizar sesión, DPAPI, transporte HTTPS, estados por ranura y
-  acciones de Cuenta/nube existentes; verificar en runtime Base64, límites de
-  memoria y rutas efectivas.
-- **API Ruby:** cambiar la subida para recibir envelope + `payload_base64`,
-  decodificar estrictamente, recalcular hash y almacenar bytes opacos. Retirar
-  la validación del documento estructurado y la derivación del ranking desde
-  campos del save. Conservar autorización, idempotencia, `parent_version_id`,
-  conflictos, errores tipados, historial y límites.
-- **Catálogos y codecs:** dejar de exigirlos para estos recorridos. Eliminar
-  configuraciones como catálogos de estado solo después de comprobar que ningún
-  otro endpoint o herramienta las usa. No borrar codecs útiles a otros
-  consumidores ni datos de versiones JSON históricas sin inspección.
-- **PostgreSQL:** ampliar el esquema mediante migración compatible y probada
-  para bytes, metadata y client score. No asumir el nombre o forma de las
-  tablas actuales; comparar todas las migraciones y datos del entorno elegido.
-- **UI:** mostrar claramente `pendiente`, `sincronizado`, `conflicto` o `error`;
-  el ranking marca el score como declarado y resalta la fila propia solo con
-  sesión. Mantener el restore desactivado y explicar el gate de #43; cualquier
-  futura confirmación de restauración solo se habilita después de esa prueba.
+## Siguientes pasos
 
-## Hitos, dependencias y criterios de salida
+### 1. Preparar una versión reproducible
 
-Antes de cada hito, el agente debe leer el issue hierarchy vigente y las
-instrucciones de [CLAUDE.md](CLAUDE.md), verificar la rama y el worktree, y
-preservar cambios/partidas del usuario. No copiar worktrees completos ni
-suponer que un prototipo o despliegue histórico está integrado.
+- Revisar los cambios locales y sus dependencias sin incluir partidas,
+  credenciales ni el trabajo concurrente del otro agente. El usuario autorizó
+  commit y push de los cambios revisados y verificados; aún no se han hecho.
+- Ejecutar la suite de Ruby, PostgreSQL aislado y Ruby PSDK de 32 bits. #45
+  exige también `podman build -f Dockerfile.ruby-3.0 -t dc-ruby30 .` seguido
+  de `podman run --rm dc-ruby30`: actualmente el contenedor carece de
+  dependencias del proyecto y falla al cargar la suite. PSDK está instalado
+  externamente; resolver el contexto sin omitir pruebas ni asumir derechos de
+  redistribución.
+- Preparar un paquete completo, limpio e inmutable; comprobarlo en dos
+  instalaciones y generar su identidad con `tools/build_compatibility_id.rb`.
+  Configurar el mismo ID y versiones en cliente y servidor. El ID es una
+  declaración, no una firma ni prueba de integridad. El compilador de PSDK
+  generó en una copia aislada un paquete experimental de Windows sin partidas
+  ni sesiones. La herramienta admite el formato compilado y calculó su ID;
+  Ruby del paquete cargó sus dependencias HTTPS y DPAPI desde el propio
+  paquete. Esto no demuestra que el juego arranque, que la nube funcione en
+  él ni que tenga derechos de redistribución. No está listo para distribuir.
 
-### Hito 0 — Base, contrato y medidas
+### 2. Coordinar staging
 
-**Depende de:** inicio; no requiere servicios remotos.
+- Render y el esquema `dungeon_critters_staging` están en uso para pruebas;
+  el esquema comparte un proyecto Supabase de producción. No modificar
+  `public` ni otros datos del proyecto. El usuario autorizó las migraciones y
+  el despliegue de staging, pero no cerrar issues ni cambiar decisiones.
+- El usuario proporcionó `9fffcecee2e49124f077d0a585ca48dad09f255e` como
+  SHA solicitado del despliegue Live. Ese commit usa un TTL de verificación
+  de 24 horas; `/health` respondió 200, pero no identifica la versión ni
+  comprueba PostgreSQL o correo.
+- La inspección de solo lectura encontró las ocho tablas originales en el
+  esquema de staging, todas con RLS y una política cada una. La lista de
+  migraciones de Supabase está vacía; no demuestra por sí sola el estado de
+  migraciones aplicadas fuera de ese registro. La columna `sessions.access_expires_at`
+  de la 003 todavía no existe; no se aplicaron cambios.
+- Antes de migrar, detener las escrituras del backend antiguo y comprobar el
+  esquema real. Aplicar 003–008 en orden con los permisos y políticas RLS
+  correspondientes, y coordinar el arranque del nuevo backend y clientes.
+  La 004 acorta enlaces pendientes emitidos con el TTL anterior: aplicarla
+  **una sola vez**, antes del backend nuevo; algunos enlaces expirarán.
+  La 005 no puede recuperar el historial anterior de alias liberados.
+- El backend local devuelve 503 en login y reenvío sin proxies confiables
+  configurados. Verificar de forma reproducible la frontera de confianza y la
+  resistencia a cabeceras falsificadas antes de desplegar; no adivinar redes
+  ni usar las redes de salida como si fueran proxies de entrada. El
+  [artículo oficial de Render](https://render.com/articles/how-render-handles-ddos-attacks)
+  confirma Cloudflare y un balanceador, pero no especifica cómo se tratan
+  cabeceras aportadas por el cliente ni las redes confiables del salto final;
+  su ejemplo leyendo el primer valor no demuestra resistencia a falsificación.
+  Para resolverlo sin esperar a terceros, observar en un servicio de prueba
+  aislado el peer y la cadena con y sin una cabecera inventada, sin registrar
+  tokens ni datos de jugadores, y contrastar el resultado con una frontera
+  verificable; una observación aislada no demuestra todas las rutas posibles. La
+  recuperación permanece apagada hasta validar también privacidad, capacidad
+  y entrega real.
+- Se creó un volcado cifrado y legible fuera del repositorio; el usuario
+  guardó la clave EFS fuera del equipo. Un ensayo restauró el volcado completo
+  en PostgreSQL Supabase aislado, sin red y en memoria sin intercambio:
+  coincidieron los recuentos de ocho tablas de staging, los seis payloads con
+  sus hashes almacenados y RLS. Se necesitaron dos roles temporales sin login.
+  El volcado no incluye propietarios/ACL, claves de Vault ni configuración
+  externa: la recuperación operativa completa del proyecto sigue sin
+  verificarse. #16 también exige usar el script de operación documentado.
+- Verificar rollback, límites, crecimiento de conflictos, costes y logs
+  redactados. No activar servicios ni migraciones solo porque `/health`
+  responda. Ver `docs/operacion-prueba-gratuita.md` y `server/README.md`.
 
-- Confirmar base reproducible, orden de carga PSDK y flujo real de guardado.
-- Determinar mediante lectura de solo bytes la ruta del archivo confirmado,
-  si el archivo que produce el ciclo de guardado puede copiarse completo,
-  formato/cabecera, tamaño real y builds de prueba; verificar disponibilidad
-  de Base64 en Ruby PSDK. No imprimir contenidos ni tocar `Saves/` reales.
-- Los contratos de #9, #34, #35, #37 y #41 ya fueron alineados al payload
-  opaco y score declarado; #36 fue supersedido. Verificar de nuevo las
-  dependencias nativas de esos issues antes de ejecutar fases posteriores.
-- Confirmar versión de API, nombres de rutas y restricciones de Render,
-  Supabase, correo y cuenta de prueba. El estado histórico de staging se
-  vuelve a comprobar de forma autorizada.
+### 3. Validar en el juego
 
-**Salida verificable:** contrato de envelope y límites versionados en el repo;
-decisiones en conflicto enumeradas; compilación de runtime y save sintético
-reproducibles; ninguna partida o secreto expuesto.
+- Con cuenta y partida de prueba, verificar subida confirmada y bytes,
+  desconexión, respuesta perdida, reinicio, reintentos, cambio de cuenta,
+  historial y conflictos por ranura. La partida local debe seguir jugable.
+- En staging, una primera partida de prueba se sincronizó; tras reiniciar,
+  el siguiente guardado produjo un conflicto inesperado. Se corrigió la
+  identificación de los bytes cargados y se probó con casos sintéticos.
+  Después se restauró una rama de conflicto y un guardado posterior indicó
+  correctamente esa rama como padre, que no era la versión vigente. Hubo un
+  nuevo conflicto. Tras resolverlo, un reinicio y guardado desde la versión
+  aceptada vigente terminaron sincronizados: el hash local coincidió con la
+  base confirmada y no quedaron subidas pendientes.
+- En la copia de staging se restauró la versión A sobre una partida local
+  distinta: el hash local coincidió con A y el respaldo con la partida
+  anterior. El usuario confirmó que A cargó tras reiniciar y que otra versión
+  aceptada cargó sin reiniciar tras restaurarla desde el título.
+- Localmente, los fallos transitorios de renovación de sesión y de subidas
+  pendientes vuelven a intentarse cada 30 segundos tras los primeros intentos;
+  las entradas agotadas anteriormente requieren reintento manual. En la copia
+  aislada, el usuario confirmó que la base era la cabeza remota, guardó sin
+  conexión y observó `synced` tras reconectar; el hash local coincidió con la
+  base confirmada y la cola quedó vacía. La prueba no demuestra por sí sola
+  que se renovara la sesión ni cubre todos los tiempos o fallos de red.
+  Una subida que recibe HTTP 401 se conserva para reintento, incluido su
+  identificador idempotente; la cuenta se comprueba de nuevo antes de subir.
+  Falta validar en el juego la recuperación al renovar o volver a iniciar sesión.
+- Al iniciar sin internet, la sesión no reapareció tras reconectar y quedó una
+  subida pendiente. Se reprodujo en pruebas que un error de DNS detenía la
+  recuperación y se corrigió localmente; al repetir la prueba en el juego, la
+  sesión siguió sin reaparecer. La causa de esa ejecución sigue sin determinarse.
+- El atajo de cuenta en el mapa provocó un cierre por un método definido en
+  la clase equivocada; se corrigió y se añadió una prueba de su despacho.
+  La opción de nube del menú de pausa permanece visible sin sesión y muestra
+  el estado local sin consultar el historial remoto. Ambas correcciones están
+  probadas automáticamente, pero falta comprobarlas en el juego.
+- Verificar cuenta, ranking e historial gráficamente, con sus errores y
+  textos en español e inglés. El usuario ya confirmó misión activa, menú
+  desplazable, fabricación, misiones, tres tipos en batalla y tres
+  habilidades visibles; la página de cintas fue retirada.
+- La restauración se ofrece únicamente desde el hub del título: Shift y
+  las flechas cambian la ranura. Tras avisar de sustitución, copia y riesgo
+  de ejecución, exige confirmación, comprueba la cuenta y bloquea colas o
+  sincronizaciones pendientes. Conserva el archivo previo con el sufijo
+  `.pre-cloud-restore-....bak`, excluido del selector de partidas de PSDK.
+  El temporal se crea en el mismo directorio, fuera del prefijo de partidas,
+  para que una interrupción tampoco lo convierta en una ranura.
+  Activación temporal en el proceso del juego:
+  `DUNGEON_CRITTERS_STAGING_RESTORE=true` junto con la URL exacta
+  `https://dungeon-critters-staging.onrender.com`. Faltan pruebas de errores,
+  interrupciones y el flujo de producción.
+- Una interrupción del proceso entre renombres y registro de procedencia no
+  es transaccional: puede requerir recuperar manualmente la copia previa o
+  resolver un conflicto posterior. No hay prueba de corte de energía.
+- Registro, correo, login persistente, alias y una entrada de ranking fueron
+  observados por el usuario. Recuperación está implementada localmente pero
+  desactivada y requiere prueba gráfica, correo real y privacidad/capacidad
+  bajo carga. Su envío asíncrono puede perder correo en un reinicio.
+- La sesión restringida de correo no verificado está implementada y probada
+  localmente: permite reenviar con credenciales, renovar y cerrar sesión,
+  impide perfil y nube y mantiene público el ranking. Las subidas en cola no
+  se consumen hasta verificar. Falta desplegarla y comprobarla en el juego y
+  con correo real. El cambio de correo sigue fuera del alcance definido.
+- Última suite headless completa: 274 pruebas y 2787 aserciones sin fallos
+  en Ruby 3.4 y en Ruby PSDK 3.0.6 de 32 bits. Una ejecución PSDK detectó
+  dependencia del orden entre tests por una sesión no limpiada; se corrigió
+  y se repitió la misma semilla sin fallos. PostgreSQL 17 aislado: 28 pruebas y 192
+  aserciones sin fallos. No sustituyen la prueba gráfica ni el despliegue.
+- La prueba DPAPI entre dos perfiles Windows pasó; no equivale a #43. El
+  correo real se probó solo para la cuenta del usuario, no para testers
+  arbitrarios con dominio y remitente verificados.
+- Faltan iconos para ranking, nube y perfil; ver `docs/interfaces-y-textos.md`.
+- El 12-DIC-2026 se corrigió el mensaje de la pantalla de historial del menú de
+  pausa: ahora indica que la carga solo se ofrece desde el hub del título y, en
+  el hub, distingue la restauración desactivada por la configuración de arranque.
+  Los textos compilados se regeneraron y la suite pasó con 281 pruebas.
+- El registro de cuentas nuevas en staging falla con HTTP 500: Resend rechaza
+  destinatarios distintos del titular de la cuenta con el remitente de prueba.
+  Se preparó y probó un parche Mailjet sobre el commit desplegado `f874629`
+  (152 pruebas, 965 aserciones, 0 fallos, 1 omisión), pero no se ha desplegado.
+  Detalle y pasos en `docs/correo-verificacion-staging.md`.
+- El 13-DIC-2026 se completó la ronda de arte: botones de control cosidos en todo
+  el proyecto (`pokedex/book_buttons.png`), transición de pausa con cortina,
+  descripción de opciones legible, fondos de cuaderno (misiones) y banco de
+  crafting, tarjeta de entrenador ajustada, y rename/arte de **Critter Cell**
+  (Poké Ball → Critter Cell en catálogos EN/ES y 96 PNG artesanales). Se
+  integró el mailer Mailjet con pruebas. La suite pasó con 294 pruebas y 2961
+  aserciones; el arranque no añadió errores. La verificación visual en juego
+  sigue pendiente de las capturas del usuario.
+  Ver `docs/interfaces-libro.md` y `docs/critter-cell.md`.
+- Esta copia incluye `psdk-online.bat` y `tools/verify_online_config.rb`. El
+  lanzador aplica solo a ese proceso la URL de staging, el bundle CA de PSDK, la
+  compatibilidad `source-23a04f2...` y la restauración de staging; `--check`
+  ejecuta una verificación de solo lectura. El 12-DIC-2026 esa verificación pasó
+  13 comprobaciones sin avisos: TLS y `/health`, rutas de sesión, nube y ranking
+  presentes, contrato del ranking, carga del cliente, sesión persistente y una
+  subida pendiente en cola con la misma compatibilidad. La prueba gráfica de
+  cuenta, subida, restauración y ranking sigue pendiente y no se declara
+  completada. Ver `docs/nube-en-juego.md`.
 
-### Hito 1 — Almacenamiento y API de save versions
+## Trabajo paralelo: habilidades y terrenos
 
-**Depende de:** hito 0; autenticación/cuenta verificada existentes; base de
-datos temporal.
+Se implementaron habilidades simultáneas y propias, predicados para tipos
+personalizados y seis terrenos de mapa. Las pruebas focalizadas pasaron:
+33 pruebas y 620 aserciones en Ruby 3.4; cubren, entre otros, acumulación,
+supresión, copia, mensajes y cambio de terreno. En Ruby PSDK 3.0 las pruebas
+de tipos, Drainfang y terrenos pasaron, pero dos pruebas de habilidades
+múltiples fallaron porque invocan `Enumerator#compact`, no disponible en
+esa versión; esto no demuestra un fallo de la mecánica. Los mapas 22 y 25
+tienen terreno asignado en la configuración actual. Falta validar combates
+completos, avisos, balance y presentación en el juego; no hay gráficos
+específicos de terreno. Este trabajo no cambia los gates de nube y ranking.
 
-- Crear migración para slots, blobs, versiones/conflictos, idempotencia y
-  leaderboard, adaptada al esquema real sin re-aplicar migraciones a staging.
-- Implementar subida JSON/Base64, hash de bytes decodificados, límites, dueño,
-  padre vigente y respuesta accepted/conflict.
-- Implementar listado paginado y descarga privada de bytes exactos.
-- Mantener atomicidad entre save version, puntero vigente, deduplicación y
-  mejor resultado; usar pruebas PostgreSQL aisladas.
+## Límites operativos
 
-**Salida verificable:** round-trip byte-a-byte con bytes sintéticos; pruebas de
-hash incorrecto, Base64 inválido, tamaño, autorización cruzada, idempotencia,
-reuso distinto de ID, padre obsoleto y rollback transaccional. El servidor no
-instancia ni deserializa ningún objeto del save.
+- No imprimir ni compartir credenciales, correos, tokens, cabeceras, contenido
+  de saves ni respaldos. La copia de base de datos no revierte efectos externos
+  de código malicioso.
+- El límite por correo/IP y la entrega de recuperación tienen capacidad
+  acotada; pueden bloquear usuarios o perder correo. Los tiempos bajo carga y
+  la topología real de Render aún no están demostrados.
+- Pendientes de #9: lista básica de términos de alias; la selección de términos
+  y tratamiento de falsos positivos necesitan una política explícita.
+- Antes de modificar servicios o fuentes de despliegue, comprobar el estado
+  actual y preservar los cambios concurrentes. Merge, producción, cambios de
+  issues y activación de restore fuera de staging requieren autorización específica.
+- Las ramas públicas `main` e `issue-23-sessions` ya contienen partidas y
+  registros versionados. No incorporar nuevas partidas ni propagar los
+  cambios de datos personales en una integración; retirar archivos del árbol
+  no elimina los objetos históricos ni copias ya realizadas. La estrategia
+  de limpieza y cualquier reescritura de historia requieren autorización.
+- La rama aislada `integration/cloud-release` parte de `main` y deja de
+  versionar partidas y logs en revisiones futuras, sin borrar archivos locales.
+  Aún no incorpora la nube: `main` y el prototipo tienen esquemas distintos
+  para sesiones y para la tabla `save_versions`, y `main` exige TLS PostgreSQL
+  `verify-full` mientras el prototipo usa una conexión directa. Se requiere
+  una integración y migración que preserven los datos de ambos modelos y las
+  garantías de `main`, con ensayos aislados antes de cualquier despliegue.
+- Existe una integración **local y no publicada** en el worktree aislado:
+  mantiene versiones estructuradas y opacas en tablas separadas, reutiliza
+  sesiones, perfiles y TLS de `main`, y agrega RLS a las tablas nuevas.
+  PostgreSQL aislado probó conservación del registro antiguo, idempotencia,
+  conflictos, aislamiento entre cuentas, sesión vencida y bloqueo RLS para
+  un rol de lectura sin bypass. No se han migrado los saves existentes de
+  staging ni verificado allí los permisos efectivos del backend.
+- La integración local se compiló en una copia aislada, sin saves ni sesiones.
+  El paquete contiene los scripts de cuenta, nube y ranking, pero carece de
+  audio porque la rama limpia no incluye esos recursos. PSDK omitió Fiddle:
+  se añadió desde la instalación local y el Ruby empaquetado pudo cargar
+  HTTPS y la biblioteca de DPAPI. Aún no se ha probado
+  visualmente ni con el backend compatible; no es una versión final.
 
-### Hito 2 — Captura, cola y subida desde el juego
-
-**Depende de:** hito 1 y ciclo de guardado local confirmado.
-
-- Capturar bytes solo después de confirmar el guardado local.
-- Crear y guardar pending snapshot con vínculo de cuenta/ranura, score,
-  compatibilidad, hash, padre e `upload_id` estable.
-- Usar HTTPS en segundo plano, límites de retry, estado por ranura y acción de
-  retry manual. El guardado local sigue disponible sin cuenta o red.
-- No borrar una operación pending hasta observar aceptación del servidor.
-
-**Salida verificable:** pruebas de juego/runtime para online, offline,
-respuesta perdida, reinicio, repetición idempotente, dos cuentas/slots y
-conflicto; indicador sincronizado solo después de aceptación confirmada.
-
-### Hito 3 — Historial y resolución local de conflictos
-
-**Depende de:** hitos 1–2, cuenta verificada, compatibilidad identificada y
-criterios de #35/#37.
-
-- Mostrar historial remoto y metadatos declarados sin presentar el score como
-  verificado; mantener el acceso autenticado y aislado por cuenta.
-- Permitir que el jugador elija la rama local para crear una nueva subida con
-  el padre remoto vigente; no borrar las ramas de conflicto remotas.
-- Mantener descarga/restauración apagada en esta entrega. #43 es un gate
-  manual futuro y requiere un segundo Windows.
-
-**Salida verificable:** conflictos se pausan por ranura, la rama local puede
-avanzar desde el padre vigente sin sobrescribir ramas, y las pruebas confirman
-que restaurar desde remoto sigue imposible con `remote_restore_enabled=false`.
-
-### Hito 4 — Ranking desde el juego
-
-**Depende de:** hito 1 (persistencia transaccional) y perfil/alias; puede
-desarrollarse en paralelo con el hito 2 después de cerrar el contrato API.
-
-- Asociar client score solo a una versión aceptada; persistir el mejor
-  histórico de la cuenta, aunque versiones antiguas se poden.
-- Implementar ranking público paginado sin sesión y presentación no bloqueante
-  desde el juego, incluyendo posición, alias, medallas, especies capturadas,
-  tiempo y fecha; manejar vacío, errores y resaltar la propia entrada solo
-  cuando haya sesión.
-- Presentar claramente que el score es declarado y no verificado.
-
-**Salida verificable:** orden, desempate, empate repetido, mejor histórico,
-exclusión de conflictos, paginación, privacidad, cliente que declara valores
-distintos y pantalla probada en Windows.
-
-### Hito 5 — Operación y aceptación de alcance actual
-
-**Depende de:** hitos 1–4, #16 y criterios de prueba vigentes (#44–#45).
-
-- Ejecutar CI Ruby 3.0, pruebas API/PostgreSQL aisladas, límites, concurrencia,
-  aislamiento entre cuentas y pruebas del runtime PSDK distribuido de 32 bits.
-- Ensayar backup y restauración PostgreSQL en base temporal; documentar
-  retención de blobs y borrado de cuenta.
-- Verificar Render, Resend, TLS, outbox, logs redactados, health check,
-  límites/costes y rollback. Usar cuentas de prueba dedicadas.
-- Dejar explícitamente #43 abierto hasta completar manualmente el recorrido
-  de segundo dispositivo, sin IDs privados, emails, tokens ni contenido de
-  save.
-
-**Salida verificable:** los recorridos activos de subida y ranking pasan con
-evidencia reproducible, servicio y respaldo recuperables y decisiones de
-riesgo visibles. La restauración no se declara completa; requiere el gate
-humano de #43. No confundir tests headless con aceptación gráfica o despliegue.
-
-### Grafo resumido
-
-```text
-H0 contrato/base
-  -> H1 API + BYTEA + versiones + scores
-      -> H2 guardado local -> pending -> upload
-          -> H3 historial + resolución local
-      -> H4 leaderboard API/UI (tras cuenta/alias)
-H1 + H2 + H3 + H4 -> H5 operación/aceptación (#16, #44, #45)
-H3 -> restore futuro, solo tras prueba humana #43
-```
-
-La cuenta, verificación de correo, DPAPI, HTTPS y UI de título/pausa son
-dependencias transversales. Releer los bloqueos nativos de GitHub: el grafo
-anterior es orientativo y no sustituye las dependencias oficiales.
-
-## Bloqueos y puertas humanas
-
-1. **Contrato canónico:** #9, #34, #35, #37 y #41 están alineados al enfoque
-   opaco/declarado; #36 está supersedido y cerrado. #43 sigue diferido y
-   abierto. Confirmar el estado y las dependencias en GitHub antes de declarar
-   cualquier criterio satisfecho.
-2. **Save source y compatibilidad:** el inspector local informado por el
-   usuario reportó `primary_saves: 6; inspected: 0; unavailable: 6`; las
-   variables propias, user-data, nuzlocke y bayas quedaron indeterminadas.
-   El flujo de bytes tras guardado confirmado debe probarse con una partida
-   controlada, sin exponer ni modificar saves reales.
-3. **Riesgo `Marshal`:** el usuario acepta ese riesgo para reconsiderarlo,
-   pero restore permanece apagado hasta el gate humano de #43. Hash, TLS y
-   autenticación no neutralizan ejecución de código; una copia recuperable
-   tampoco revierte efectos externos.
-4. **Ranking falsificable:** no hay forma de probar el score desde un blob
-   opaco sin volver a parsearlo. El producto acepta manipulación; valida solo
-   shape/rangos y no lo etiqueta como verificado.
-5. **Staging/credenciales:** estado de Heroku/Supabase/Resend no comprobado en
-   su totalidad. El usuario autorizó staging y Supabase permite consultar el
-   esquema, pero sus tablas anteriores difieren de la base local:
-   `cloud_slots` usa otro identificador, las sesiones separan vencimientos y
-   los perfiles requieren `alias_normalized`. El usuario aprobó un esquema
-   nuevo aislado, conservando el anterior intacto. El esquema y el rol limitado
-   están creados y comprobados; el usuario desplegó staging y confirmó el
-   acceso con una cuenta. Falta validar subida y ranking de extremo a extremo.
-   La prueba inicial de Resend sin dominio propio usa `onboarding@resend.dev`
-   solo hacia el correo registrado en Resend; no equivale a correo para testers
-   arbitrarios. Mantener secretos fuera de repo/chat. La autorización del usuario
-   cubre el esquema aislado en el proyecto de producción, no el borrado o la
-   modificación de las tablas existentes, cambios de DNS ni costes adicionales.
-7. **Cuentas:** el enlace de verificación abre una página de confirmación y
-   envía el token por POST tras una acción explícita. El usuario confirmó
-   recepción, verificación e inicio de sesión reales; el aviso de registro no
-   confirmó la solicitud, y aún falta completar recuperación de acceso.
-6. **Prueba secundaria:** #43 requiere un segundo Windows y preservar la
-   partida actual. Ningún agente puede declarar restore listo solo con
-   simulaciones o un test headless.
-
-## Reglas de ejecución para agentes
-
-- Cada ticket comienza leyendo cuerpo, comentarios, padre, dependencias y
-  decisiones vigentes; revisar también este roadmap y el estado del worktree.
-- Mantener cambios enfocados. No reescribir datos/partidas ni cambiar
-  decisiones aprobadas. Modificar issues solo con autorización explícita y
-  mantener su cuerpo y dependencias coherentes. No guardar secretos reales
-  en archivos, comandos visibles, logs o pruebas.
-- No cerrar una fase por existencia de código: ejecutar pruebas del contrato,
-  registrar resultado exacto y verificar criterios de salida de esa fase.
-- Separar evidencia local, staging y producción. No afirmar que un proveedor,
-  correo, respaldo o build está activo sin verificación actual autorizada.
-- Reportar al completar cada hito: objetivo, decisiones, archivos, tests,
-  aceptación satisfecha/bloqueada, riesgos y tareas manuales pendientes.
-- No hacer commit, push, merge, migración remota, deploy ni activar restore sin
-  autorización expresa.
+- Critter Cells: 9 modelos monocolor, 23 materiales, recetas runtime y bonus de captura; iconos/animaciones generados; textos 170/171 corregidos.

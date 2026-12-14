@@ -1,6 +1,6 @@
 # Investigación: protección de tokens con el usuario de Windows
 
-> **Estado:** prueba local ejecutada el 2026-11-12 con Ruby de PSDK. Las afirmaciones marcadas como **NO VERIFICADO** no se probaron.
+> **Estado:** prueba local ejecutada el 2026-11-12 con Ruby de PSDK; prueba entre perfiles comunicada por el usuario el 2026-12-07. Las afirmaciones marcadas como **NO VERIFICADO** no se probaron.
 
 ## Decisión
 
@@ -59,7 +59,40 @@ El script de prueba escribió un archivo binario:
 | 8-11 | Longitud del texto cifrado, entero sin signo little-endian de 32 bits |
 | 12-fin | Salida opaca de `CryptProtectData` |
 
-La entropía no se guarda en ese archivo. En la prueba se generó aleatoriamente y se mantuvo solo en memoria; al usar una entropía distinta, `CryptUnprotectData` falló. Una implementación de producto debe definir cómo obtiene una entropía estable antes de adoptar este formato. No debe confundir una entropía incluida en el binario cliente con un secreto resistente frente a un atacante que controla el equipo.
+La implementación usa `SHA256("Dungeon Critters DPAPI session v1\0" + origen)`,
+donde el origen es `https://`, host en minúsculas y puerto explícito. Es estable
+entre reinicios y separa servicios; no es un secreto. La protección real depende
+de DPAPI y del perfil de Windows. Cada origen tiene un archivo cuyo nombre es el
+SHA-256 del origen en `%APPDATA%\Dungeon Critters\sessions`. Solo contiene el
+refresh token cifrado, nunca la contraseña ni el access token. La escritura
+usa archivo temporal y reemplazo; un archivo inválido se mueve a cuarentena.
+
+Al arrancar se intenta renovar en segundo plano y se guarda el refresh token
+rotado antes de instalar la sesión. Al cerrar sesión se elimina el archivo
+antes de revocar en el servidor. Si la red falla al arrancar, se conserva el
+archivo y se pide iniciar sesión; al reiniciar se puede volver a intentar.
+Un fallo de escritura o eliminación se informa y no se presenta como éxito.
+La protección persistente se desactiva sin alternativa en texto plano si
+Fiddle/DPAPI no está disponible o el Ruby no es Windows de 32 bits.
+
+`test/online/dpapi_store_proof.rb`, ejecutado con el Ruby PSDK de 32 bits,
+prueba con tokens sintéticos la protección real, ausencia, versión inválida,
+corrupción, entropía de otro origen, cuarentena, inicio de sesión, reinicio,
+rotación y cierre de sesión. El otro origen es una prueba de entropía
+incorrecta, **no** una prueba con otro usuario Windows.
+
+`test/online/dpapi_cross_user_proof.rb` realiza la prueba entre perfiles con
+un token sintético y el mismo origen: el primer perfil comprueba su propia
+lectura y genera una prueba; el segundo debe ser un SID distinto, comprobar
+su propio cifrado y rechazar y poner en cuarentena la prueba del primero.
+El usuario ejecutó la segunda fase en otro perfil del mismo equipo y comunicó:
+
+```text
+Different Windows user rejected; quarantine and own-user round trip: PASS
+```
+
+La primera fase pasó en el perfil original. Esta evidencia corresponde al
+escenario sintético ejecutado, no a una prueba en otro equipo.
 
 ## Recuperación ante fallo
 
@@ -69,11 +102,22 @@ La entropía no se guarda en ese archivo. En la prueba se generó aleatoriamente
 | Último byte del texto cifrado alterado | `DpapiError` | Considerar el token no recuperable; eliminar o poner en cuarentena el archivo y pedir inicio de sesión. |
 | Entropía incorrecta | `DpapiError` | Tratar como token no recuperable; no reintentar con datos relajados. |
 | Magia, versión o longitud inválidas | `InvalidTokenHeader` | Rechazar el archivo antes de llamar a DPAPI. |
-| Otro usuario de Windows | **NO VERIFICADO:** no se ejecutó. | Tratar el fallo de descifrado como token no recuperable. |
+| Otro usuario de Windows en el mismo equipo | Rechazo y cuarentena del token sintético; ida y vuelta propia: PASS, comunicado por el usuario. | Tratar el fallo de descifrado como token no recuperable. |
 | Otro equipo | **NO VERIFICADO:** no se ejecutó. | Tratar el fallo de descifrado como token no recuperable. |
 
 ## Límites
 
-La prueba demuestra una llamada local de ida y vuelta bajo el usuario actual, no propiedades de seguridad entre perfiles, equipos, restauraciones de perfil, cambios de contraseña ni versiones de Windows. Esas situaciones permanecen **NO VERIFICADAS** y requieren pruebas separadas con cuentas y equipos de ensayo.
+Las pruebas abarcan ida y vuelta local y rechazo del token sintético por otro
+perfil del mismo equipo. No verifican otro equipo, restauraciones de perfil,
+cambios de contraseña ni otras versiones de Windows; esas situaciones requieren
+pruebas separadas con cuentas y equipos de ensayo.
 
 El script `tools/windows/dpapi_token_proof.rb` solo es válido con el Ruby de 32 bits de PSDK, porque empaqueta los punteros con 4 bytes; no se ha probado con Ruby de 64 bits.
+
+La implementación no coordina varias instancias del juego en el mismo perfil:
+la rotación concurrente de un mismo refresh token puede exigir volver a iniciar
+sesión. Una interrupción entre la rotación en el servidor y la escritura
+local también puede invalidar el token guardado; no hay recuperación de ese
+token sin un nuevo inicio de sesión. El usuario confirmó que una sesión real
+permaneció iniciada después de cerrar y volver a abrir el juego en su equipo.
+Esto no verifica el aislamiento en otro equipo.
