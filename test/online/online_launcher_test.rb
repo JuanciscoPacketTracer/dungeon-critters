@@ -9,8 +9,8 @@ class OnlineLauncherTest < Minitest::Test
   ROOT = File.expand_path('../..', __dir__)
   LAUNCHER = File.join(ROOT, 'psdk.bat')
   ONLINE_ALIAS = File.join(ROOT, 'psdk-online.bat')
-  GAME = File.join(ROOT, 'Game.rb')
-  ENVIRONMENT = File.join(ROOT, 'online_environment.rb')
+  ENVIRONMENT = File.join(ROOT, 'scripts', '00001 Online', '00000 0 0 OnlineEnvironment.rb')
+  AUTH_CLIENT = File.join(ROOT, 'scripts', '00001 Online', '00000 AuthClient.rb')
   TOOL = File.join(ROOT, 'tools', 'verify_online_config.rb')
   DOC = File.join(ROOT, 'docs', 'nube-en-juego.md')
 
@@ -69,14 +69,14 @@ class OnlineLauncherTest < Minitest::Test
     refute_match(/staging_synthetic|Read-Host|request\(method: :post/i, tool)
   end
 
-  def test_game_loader_applies_online_defaults_before_psdk
-    game = File.read(GAME, mode: 'rb')
+  def test_project_script_applies_online_defaults_before_auth_client
     environment = File.read(ENVIRONMENT, mode: 'rb')
-    assert_includes game, "require_relative 'online_environment'"
     assert_includes environment, "DUNGEON_CRITTERS_OFFLINE"
     assert_includes environment, "https://dungeon-critters-staging.onrender.com"
     assert_includes environment, 'source-23a04f2ae3ec4a18398d0e4ab4a9dcd26bd3f186'
     refute_match(/RESEND_API_KEY|BEGIN [A-Z ]*PRIVATE KEY|re_[A-Za-z0-9]{16,}/i, environment)
+    assert_operator File.basename(ENVIRONMENT), :<, File.basename(AUTH_CLIENT),
+                    'el script de entorno debe cargarse antes que AuthClient'
   end
 
   def test_documentation_mentions_the_normal_launcher

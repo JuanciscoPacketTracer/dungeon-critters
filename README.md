@@ -117,8 +117,10 @@ habilites restauración fuera del entorno autorizado.
 `.\psdk.bat` inicia el juego con la configuración de staging ya aplicada:
 cuentas, partidas en la nube y ranking. Es el mismo comando que usa Pokémon
 Studio (`cmd.exe /c psdk.bat debug`), así que no hace falta un lanzador especial
-para abrir el proyecto normalmente. `Game.rb` aplica estos valores antes de
-cargar PSDK, aunque Studio regenere `psdk.bat`.
+para abrir el proyecto normalmente. El script de proyecto
+`scripts/00001 Online/00000 0 0 OnlineEnvironment.rb` aplica estos valores antes
+de cargar AuthClient y CloudSaveClient, aunque Studio regenere `Game.rb` o
+`psdk.bat`.
 
 ```powershell
 .\psdk.bat
