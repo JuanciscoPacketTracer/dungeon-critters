@@ -14,9 +14,13 @@ module DungeonCritters
     MAX_PAYLOAD_BYTES = 256 * 1024
     MAX_SLOT = 99
     MAX_PAGE_SIZE = 100
+    ALIAS_COOLDOWN = 30 * 24 * 60 * 60
+    ALIAS_RESERVATION = 90 * 24 * 60 * 60
     UUID_PATTERN = /\A[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z/i
     SHA256_PATTERN = /\A[0-9a-f]{64}\z/
     PUBLIC_FIELDS = %w[position alias medals species_caught play_time_seconds accepted_at is_self].freeze
+    PARTY_FIELDS = %w[species_id form female shiny egg].freeze
+    MAX_PARTY_SIZE = 6
     VERSION_FIELDS = %w[
       version_id parent_version_id status payload_sha256 payload_size game_version
       psdk_version compatibility_id medals species_caught play_time_seconds accepted_at
@@ -30,19 +34,28 @@ module DungeonCritters
     class ConflictError < StandardError; end
     class AliasCooldownError < StandardError; end
     class AliasUnavailableError < StandardError; end
+    class IncompatibleBuildError < StandardError; end
+    class CompatibilityUnavailableError < StandardError; end
 
     Upload = Struct.new(
       :upload_id, :parent_version_id, :request_sha256, :payload, :payload_sha256,
       :game_version, :psdk_version, :compatibility_id, :medals, :species_caught,
-      :play_time_seconds,
+      :play_time_seconds, :party,
       keyword_init: true
     )
 
     class App
-      def initialize(repository: nil, fallback: nil, clock: -> { Time.now.utc })
+      def initialize(repository: nil, fallback: nil, clock: -> { Time.now.utc }, compatible_build: nil)
         @repository = repository || PostgresRepository.new(ENV.fetch('DATABASE_URL'))
         @fallback = fallback
         @clock = clock
+        fields = %w[game_version psdk_version compatibility_id]
+        unless compatible_build.nil? ||
+               (compatible_build.is_a?(Hash) && compatible_build.keys.sort == fields.sort &&
+                fields.all? { |field| compatible_build[field].is_a?(String) && !compatible_build[field].strip.empty? })
+          raise ArgumentError, 'compatible_build must contain the three non-empty build identifiers'
+        end
+        @compatible_build = compatible_build&.dup&.freeze
       end
 
       def call(env)
@@ -54,6 +67,10 @@ module DungeonCritters
         json(response.fetch(:status), response.fetch(:body), request_id)
       rescue PayloadTooLargeError
         problem(413, 'payload_too_large', request_id)
+      rescue IncompatibleBuildError
+        problem(422, 'incompatible_build', request_id)
+      rescue CompatibilityUnavailableError
+        problem(503, 'compatibility_unconfigured', request_id)
       rescue EmailUnverifiedError
         problem(403, 'email_unverified', request_id)
       rescue RequestError
@@ -104,7 +121,7 @@ module DungeonCritters
       end
 
       def public_profile(method, env, path)
-        user = authenticated_user(env, require_verified: false)
+        user = authenticated_user(env, require_verified: true)
         if method == 'GET'
           { status: 200, body: @repository.profile(user.fetch(:id)).merge('user_id' => user.fetch(:id)) }
         else
@@ -121,13 +138,14 @@ module DungeonCritters
       end
 
       def public_leaderboard(env)
-        limit, offset = pagination(env)
+        limit, offset, include_party = leaderboard_pagination(env)
         rows = @repository.leaderboard(limit: limit + 1, offset: offset)
         has_more = rows.length > limit
         items = rows.first(limit)
         viewer_id = optional_leaderboard_viewer(env)
         items.each do |item|
           item['is_self'] = item.delete('user_id') == viewer_id
+          item.delete('party') unless include_party
         end
         {
           status: 200,
@@ -142,7 +160,7 @@ module DungeonCritters
         return nil if env.fetch('HTTP_AUTHORIZATION', '').to_s.empty?
 
         authenticated_user(env, require_verified: true).fetch(:id)
-      rescue AuthenticationError
+      rescue AuthenticationError, EmailUnverifiedError
         nil
       end
 
@@ -166,9 +184,16 @@ module DungeonCritters
           upload_id parent_version_id game_version psdk_version compatibility_id
           payload_base64 payload_sha256 client_score
         ]
-        require_exact_keys(body, required)
+        require_keys(body, required, required + %w[party])
         request = build_upload(body)
-        result = @repository.upload(user_id, slot, request)
+        compatibility_error = if !@compatible_build
+                                CompatibilityUnavailableError
+                              elsif %w[game_version psdk_version compatibility_id].any? do |field|
+                                      request.public_send(field) != @compatible_build.fetch(field)
+                                    end
+                                IncompatibleBuildError
+                              end
+        result = @repository.upload(user_id, slot, request, compatibility_error: compatibility_error)
         { status: result.fetch('status') == 'conflict' ? 409 : 201, body: result }
       end
 
@@ -208,6 +233,7 @@ module DungeonCritters
         medals = bounded_integer(score.fetch('medals'), 0, 100, 'medals')
         species = bounded_integer(score.fetch('species_caught'), 0, 100_000, 'species_caught')
         play_time = bounded_integer(score.fetch('play_time_seconds'), 0, 2_147_483_647, 'play_time_seconds')
+        party = parse_party(body['party'])
 
         canonical = deep_sort(body)
         Upload.new(
@@ -221,7 +247,8 @@ module DungeonCritters
           compatibility_id: compatibility_id,
           medals: medals,
           species_caught: species,
-          play_time_seconds: play_time
+          play_time_seconds: play_time,
+          party: party
         )
       rescue ArgumentError
         raise RequestError, 'invalid Base64 payload'
@@ -266,9 +293,20 @@ module DungeonCritters
 
       def pagination(env)
         query = URI.decode_www_form(env.fetch('QUERY_STRING', '')).to_h
+        build_pagination(query)
+      end
+
+      def leaderboard_pagination(env)
+        query = URI.decode_www_form(env.fetch('QUERY_STRING', '')).to_h
+        limit, offset = build_pagination(query, extra: %w[include_party])
+        include_party = %w[1 true].include?(query['include_party'])
+        [limit, offset, include_party]
+      end
+
+      def build_pagination(query, extra: [])
         limit = query.key?('limit') ? Integer(query.fetch('limit'), 10) : 20
         raise RequestError, 'invalid page size' unless limit.between?(1, MAX_PAGE_SIZE)
-        raise RequestError, 'unknown query parameter' unless (query.keys - %w[limit before]).empty?
+        raise RequestError, 'unknown query parameter' unless (query.keys - (%w[limit before] + extra)).empty?
 
         [limit, decode_cursor(query['before'])]
       rescue ArgumentError
@@ -294,6 +332,35 @@ module DungeonCritters
       def require_exact_keys(value, expected)
         unless value.is_a?(Hash) && value.keys.sort == expected.sort
           raise RequestError, 'unknown or missing fields'
+        end
+      end
+
+      def require_keys(value, required, allowed)
+        unless value.is_a?(Hash) && (required - value.keys).empty? && (value.keys - allowed).empty?
+          raise RequestError, 'unknown or missing fields'
+        end
+      end
+
+      def parse_party(value)
+        return [] if value.nil?
+        unless value.is_a?(Array) && value.length <= MAX_PARTY_SIZE
+          raise RequestError, 'invalid party'
+        end
+
+        value.map do |member|
+          require_exact_keys(member, PARTY_FIELDS)
+          species_id = bounded_integer(member.fetch('species_id'), 0, 100_000, 'species_id')
+          form = bounded_integer(member.fetch('form'), 0, 99, 'form')
+          %w[female shiny egg].each do |field|
+            raise RequestError, "invalid #{field}" unless [true, false].include?(member.fetch(field))
+          end
+          {
+            'species_id' => species_id,
+            'form' => form,
+            'female' => member.fetch('female'),
+            'shiny' => member.fetch('shiny'),
+            'egg' => member.fetch('egg')
+          }
         end
       end
 
@@ -365,6 +432,8 @@ module DungeonCritters
       def initialize(clock: -> { Time.now.utc })
         @users = {}
         @profiles = {}
+        @profile_changed_at = {}
+        @alias_reservations = {}
         @slots = {}
         @versions = {}
         @uploads = {}
@@ -384,16 +453,26 @@ module DungeonCritters
         { 'public_alias' => @profiles[user_id] }
       end
 
-      def update_profile(user_id, alias_name, _now)
+      def update_profile(user_id, alias_name, now)
         normalized = alias_name.downcase
+        current = @profiles[user_id]
+        return { 'public_alias' => current } if current && current.downcase == normalized
+        raise AliasCooldownError if current && @profile_changed_at.fetch(user_id) > now - ALIAS_COOLDOWN
+
+        @alias_reservations.delete_if { |_name, reservation| reservation.fetch(:until) <= now }
+        reservation = @alias_reservations[normalized]
+        raise AliasUnavailableError if reservation && reservation.fetch(:user_id) != user_id
         if @profiles.any? { |owner, value| owner != user_id && value.downcase == normalized }
           raise AliasUnavailableError
         end
+        @alias_reservations[current.downcase] = { user_id: user_id, until: now + ALIAS_RESERVATION } if current
+        @alias_reservations.delete(normalized)
         @profiles[user_id] = alias_name
+        @profile_changed_at[user_id] = now
         { 'public_alias' => alias_name }
       end
 
-      def upload(user_id, slot, request)
+      def upload(user_id, slot, request, compatibility_error: nil)
         key = [user_id, request.upload_id]
         if (previous = @uploads[key])
           raise ConflictError unless previous[:digest] == request.request_sha256
@@ -401,6 +480,7 @@ module DungeonCritters
           return previous[:response].dup
         end
 
+        raise compatibility_error if compatibility_error
         slot_key = [user_id, slot]
         current = @slots[slot_key]
         status = current == request.parent_version_id ? 'accepted' : 'conflict'
@@ -461,7 +541,7 @@ module DungeonCritters
       def leaderboard(limit:, offset:)
         @leaderboard.values.select { |entry| @profiles.key?(entry.fetch('user_id')) }
           .sort_by do |entry|
-            [-entry.fetch('medals'), -entry.fetch('species_caught'), entry.fetch('play_time_seconds'),
+            [-entry.fetch('medals'), -entry.fetch('species_caught'), -entry.fetch('play_time_seconds'),
              entry.fetch('accepted_at'), entry.fetch('user_id')]
           end.map.with_index(1) do |entry, position|
             {
@@ -471,7 +551,8 @@ module DungeonCritters
               'medals' => entry.fetch('medals'),
               'species_caught' => entry.fetch('species_caught'),
               'play_time_seconds' => entry.fetch('play_time_seconds'),
-              'accepted_at' => entry.fetch('accepted_at')
+              'accepted_at' => entry.fetch('accepted_at'),
+              'party' => entry.fetch('party', [])
             }
           end.drop(offset).first(limit)
       end
@@ -479,9 +560,12 @@ module DungeonCritters
       private
 
       def update_leaderboard(user_id, version_id, request, accepted_at)
-        new_score = [request.medals, request.species_caught, -request.play_time_seconds]
+        new_score = [request.medals, request.species_caught, request.play_time_seconds]
         old = @leaderboard[user_id]
-        old_score = old && [old.fetch('medals'), old.fetch('species_caught'), -old.fetch('play_time_seconds')]
+        old_score = old && [old.fetch('medals'), old.fetch('species_caught'), old.fetch('play_time_seconds')]
+        if old && request.party && !request.party.empty?
+          old['party'] = request.party
+        end
         return if old_score && (new_score <=> old_score) <= 0
 
         @leaderboard[user_id] = {
@@ -490,7 +574,8 @@ module DungeonCritters
           'medals' => request.medals,
           'species_caught' => request.species_caught,
           'play_time_seconds' => request.play_time_seconds,
-          'accepted_at' => accepted_at
+          'accepted_at' => accepted_at,
+          'party' => request.party || []
         }
       end
 
@@ -527,7 +612,8 @@ module DungeonCritters
                JOIN users ON users.id = sessions.user_id
               WHERE sessions.access_token_digest = $1
                 AND sessions.revoked_at IS NULL
-                AND sessions.expires_at > now()',
+                AND sessions.expires_at > now()
+                AND sessions.access_expires_at > now()',
             [Digest::SHA256.hexdigest(token)]
           ).first
           row && { id: row.fetch('id'), verified: row.fetch('verified') == 't' }
@@ -547,6 +633,7 @@ module DungeonCritters
       def update_profile(user_id, alias_name, now)
         with_connection do |connection|
           connection.transaction do
+            connection.exec("SELECT pg_advisory_xact_lock(hashtext('dungeon_critters_aliases'))")
             row = connection.exec_params(
               'SELECT public_alias, alias_changed_at FROM public_profiles WHERE user_id = $1 FOR UPDATE',
               [user_id]
@@ -555,12 +642,14 @@ module DungeonCritters
               if row.fetch('public_alias').casecmp?(alias_name)
                 { 'public_alias' => row.fetch('public_alias') }
               else
-                raise AliasCooldownError if Time.parse(row.fetch('alias_changed_at')) > now - (30 * 24 * 60 * 60)
+                raise AliasCooldownError if Time.parse(row.fetch('alias_changed_at')) > now - ALIAS_COOLDOWN
 
+                reserve_and_claim_alias(connection, user_id, row.fetch('public_alias'), alias_name, now)
                 write_profile(connection, user_id, alias_name, now)
                 { 'public_alias' => alias_name }
               end
             else
+              reserve_and_claim_alias(connection, user_id, nil, alias_name, now)
               write_profile(connection, user_id, alias_name, now)
               { 'public_alias' => alias_name }
             end
@@ -570,7 +659,7 @@ module DungeonCritters
         raise AliasUnavailableError
       end
 
-      def upload(user_id, slot, request)
+      def upload(user_id, slot, request, compatibility_error: nil)
         with_connection do |connection|
           connection.transaction do
             connection.exec_params(
@@ -588,6 +677,7 @@ module DungeonCritters
               next JSON.parse(previous.fetch('response'))
             end
 
+            raise compatibility_error if compatibility_error
             connection.exec_params(
               'INSERT INTO cloud_save_slots (user_id, slot) VALUES ($1, $2) ON CONFLICT DO NOTHING',
               [user_id, slot]
@@ -619,6 +709,7 @@ module DungeonCritters
                 [user_id, slot, version_id]
               )
               update_best_result(connection, user_id, version_id, request, row.fetch('accepted_at'))
+              update_latest_party(connection, user_id, request.party)
               prune_accepted_versions(connection, user_id, slot, version_id)
             end
             response = {
@@ -678,14 +769,14 @@ module DungeonCritters
             'WITH ranked AS (
                SELECT row_number() OVER (
                         ORDER BY entries.medals DESC, entries.species_caught DESC,
-                                 entries.play_time_seconds ASC, entries.accepted_at ASC, entries.user_id ASC
+                                 entries.play_time_seconds DESC, entries.accepted_at ASC, entries.user_id ASC
                       ) AS position,
                       profiles.public_alias AS alias, entries.user_id, entries.medals,
-                      entries.species_caught, entries.play_time_seconds, entries.accepted_at
+                      entries.species_caught, entries.play_time_seconds, entries.party, entries.accepted_at
                  FROM leaderboard_entries entries
                  JOIN public_profiles profiles ON profiles.user_id = entries.user_id
              )
-             SELECT position, alias, user_id, medals, species_caught, play_time_seconds, accepted_at
+             SELECT position, alias, user_id, medals, species_caught, play_time_seconds, party, accepted_at
                FROM ranked WHERE position > $1 ORDER BY position LIMIT $2',
             [offset, limit]
           ).map do |row|
@@ -696,6 +787,7 @@ module DungeonCritters
               'medals' => row.fetch('medals').to_i,
               'species_caught' => row.fetch('species_caught').to_i,
               'play_time_seconds' => row.fetch('play_time_seconds').to_i,
+              'party' => JSON.parse(row.fetch('party')),
               'accepted_at' => timestamp(row.fetch('accepted_at'))
             }
           end
@@ -703,6 +795,24 @@ module DungeonCritters
       end
 
       private
+
+      def reserve_and_claim_alias(connection, user_id, previous_alias, alias_name, now)
+        connection.exec_params('DELETE FROM public_alias_reservations WHERE reserved_until <= $1', [now])
+        normalized = alias_name.downcase
+        reservation = connection.exec_params(
+          'SELECT user_id FROM public_alias_reservations WHERE alias_normalized = $1', [normalized]
+        ).first
+        raise AliasUnavailableError if reservation && reservation.fetch('user_id') != user_id
+
+        if previous_alias
+          connection.exec_params(
+            'INSERT INTO public_alias_reservations (alias_normalized, user_id, reserved_until) VALUES ($1, $2, $3)
+             ON CONFLICT (alias_normalized) DO UPDATE SET user_id = $2, reserved_until = $3',
+            [previous_alias.downcase, user_id, now + ALIAS_RESERVATION]
+          )
+        end
+        connection.exec_params('DELETE FROM public_alias_reservations WHERE alias_normalized = $1', [normalized])
+      end
 
       def write_profile(connection, user_id, alias_name, now)
         connection.exec_params(
@@ -719,18 +829,29 @@ module DungeonCritters
       def update_best_result(connection, user_id, version_id, request, accepted_at)
         connection.exec_params(
           'INSERT INTO leaderboard_entries
-            (user_id, best_version_id, medals, species_caught, play_time_seconds, accepted_at)
-           VALUES ($1, $2, $3, $4, $5, $6)
+            (user_id, best_version_id, medals, species_caught, play_time_seconds, party, accepted_at)
+           VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7)
            ON CONFLICT (user_id) DO UPDATE SET best_version_id = EXCLUDED.best_version_id,
              medals = EXCLUDED.medals, species_caught = EXCLUDED.species_caught,
-             play_time_seconds = EXCLUDED.play_time_seconds, accepted_at = EXCLUDED.accepted_at
+             play_time_seconds = EXCLUDED.play_time_seconds, party = EXCLUDED.party,
+             accepted_at = EXCLUDED.accepted_at
            WHERE EXCLUDED.medals > leaderboard_entries.medals
               OR (EXCLUDED.medals = leaderboard_entries.medals AND
                   EXCLUDED.species_caught > leaderboard_entries.species_caught)
               OR (EXCLUDED.medals = leaderboard_entries.medals AND
                   EXCLUDED.species_caught = leaderboard_entries.species_caught AND
-                  EXCLUDED.play_time_seconds < leaderboard_entries.play_time_seconds)',
-          [user_id, version_id, request.medals, request.species_caught, request.play_time_seconds, accepted_at]
+                  EXCLUDED.play_time_seconds > leaderboard_entries.play_time_seconds)',
+          [user_id, version_id, request.medals, request.species_caught, request.play_time_seconds,
+           JSON.generate(request.party || []), accepted_at]
+        )
+      end
+
+      def update_latest_party(connection, user_id, party)
+        return if party.nil? || party.empty?
+
+        connection.exec_params(
+          'UPDATE leaderboard_entries SET party = $2::jsonb WHERE user_id = $1',
+          [user_id, JSON.generate(party)]
         )
       end
 

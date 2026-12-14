@@ -9,12 +9,14 @@ require_relative '../server/lib/dungeon_critters_server'
 require_relative '../server/opaque_save_api'
 
 class ServerOpaqueSavesTest < Minitest::Test
+  COMPATIBLE_BUILD = { 'game_version' => '1.0.0', 'psdk_version' => '3.0.6', 'compatibility_id' => 'build-a' }.freeze
+
   def setup
     @repository = DungeonCritters::OpaqueSaves::InMemoryRepository.new
     @repository.add_token('access-token-player-one', user_id: 'player-one')
     @repository.add_token('access-token-player-two', user_id: 'player-two')
     @repository.add_token('unverified-token-player', user_id: 'unverified', verified: false)
-    @app = DungeonCritters::OpaqueSaves::App.new(repository: @repository)
+    @app = DungeonCritters::OpaqueSaves::App.new(repository: @repository, compatible_build: COMPATIBLE_BUILD)
     @payload = "\x00DUNCR\xFFbinary save bytes\x00".b
     @upload_id = 'upload-id-player-one-0001'
   end
@@ -46,6 +48,39 @@ class ServerOpaqueSavesTest < Minitest::Test
     replay = upload
     assert_equal body, response_body(replay)
     assert_equal 201, replay.fetch(:status)
+  end
+
+  def test_incompatible_builds_are_rejected_without_creating_a_version
+    %w[game_version psdk_version compatibility_id].each do |field|
+      response = upload(build_override: { field => 'incompatible' })
+      assert_equal 422, response.fetch(:status)
+      assert_equal 'incompatible_build', response_body(response).fetch('code')
+    end
+    assert_empty @repository.list_slots('player-one')
+  end
+
+  def test_missing_compatibility_configuration_blocks_upload_but_not_public_ranking
+    @app = DungeonCritters::OpaqueSaves::App.new(repository: @repository, compatible_build: nil)
+    response = upload
+    assert_equal 503, response.fetch(:status)
+    assert_equal 'compatibility_unconfigured', response_body(response).fetch('code')
+    assert_empty @repository.list_slots('player-one')
+    assert_equal 200, request('GET', '/v1/leaderboard').fetch(:status)
+  end
+
+  def test_idempotent_replay_survives_a_build_change
+    original = upload
+    assert_equal 201, original.fetch(:status)
+    @app = DungeonCritters::OpaqueSaves::App.new(
+      repository: @repository, compatible_build: COMPATIBLE_BUILD.merge('compatibility_id' => 'new-build')
+    )
+    replay = upload
+    assert_equal 201, replay.fetch(:status)
+    assert_equal response_body(original), response_body(replay)
+    changed = upload(payload: @payload + 'changed')
+    assert_equal 409, changed.fetch(:status)
+    assert_equal 'idempotency_key_reused', response_body(changed).fetch('code')
+    assert_equal 422, upload(upload_id: 'a-new-upload-id-00000001').fetch(:status)
   end
 
   def test_rejects_reuse_of_upload_id_with_different_content
@@ -105,6 +140,76 @@ class ServerOpaqueSavesTest < Minitest::Test
     entries.each { |entry| refute_includes entry.keys, 'user_id' }
   end
 
+  def test_leaderboard_orders_more_play_time_first_and_party_is_opt_in
+    @repository.update_profile('player-one', 'Luna_7', Time.utc(2026, 12, 1))
+    @repository.update_profile('player-two', 'Nova_2', Time.utc(2026, 12, 1))
+    party = [{ 'species_id' => 25, 'form' => 0, 'female' => false, 'shiny' => false, 'egg' => false }]
+    upload(
+      score: { 'medals' => 5, 'species_caught' => 12, 'play_time_seconds' => 100 },
+      party: party
+    )
+    upload(
+      token: 'access-token-player-two', upload_id: 'upload-id-player-two-0001',
+      score: { 'medals' => 5, 'species_caught' => 12, 'play_time_seconds' => 200 },
+      party: party
+    )
+
+    plain = response_body(request('GET', '/v1/leaderboard')).fetch('items')
+    assert_equal %w[accepted_at alias is_self medals play_time_seconds position species_caught],
+                 plain.first.keys.sort
+
+    with_party = response_body(request('GET', '/v1/leaderboard', query: 'include_party=1')).fetch('items')
+    assert_equal 'Nova_2', with_party.first.fetch('alias')
+    assert_equal 200, with_party.first.fetch('play_time_seconds')
+    assert_equal party, with_party.first.fetch('party')
+    refute_includes with_party.first.keys, 'user_id'
+  end
+
+  def test_best_leaderboard_entry_uses_more_play_time
+    @repository.update_profile('player-one', 'Luna_7', Time.utc(2026, 12, 1))
+    first = response_body(upload(
+      score: { 'medals' => 5, 'species_caught' => 12, 'play_time_seconds' => 100 }
+    ))
+    upload(
+      upload_id: 'upload-id-player-one-0002',
+      parent_version_id: first.fetch('version_id'),
+      score: { 'medals' => 5, 'species_caught' => 12, 'play_time_seconds' => 200 }
+    )
+
+    entry = @repository.leaderboard(limit: 10, offset: 0).first
+    assert_equal 200, entry.fetch('play_time_seconds')
+  end
+
+  def test_party_updates_even_when_the_score_does_not_improve
+    @repository.update_profile('player-one', 'Luna_7', Time.utc(2026, 12, 1))
+    first_party = [{ 'species_id' => 1, 'form' => 0, 'female' => false, 'shiny' => false, 'egg' => false }]
+    second_party = [{ 'species_id' => 4, 'form' => 0, 'female' => false, 'shiny' => false, 'egg' => false }]
+    first = response_body(upload(
+      score: { 'medals' => 5, 'species_caught' => 12, 'play_time_seconds' => 200 },
+      party: first_party
+    ))
+    upload(
+      upload_id: 'upload-id-player-one-0002',
+      parent_version_id: first.fetch('version_id'),
+      score: { 'medals' => 5, 'species_caught' => 12, 'play_time_seconds' => 100 },
+      party: second_party
+    )
+
+    entry = @repository.leaderboard(limit: 10, offset: 0).first
+    assert_equal 200, entry.fetch('play_time_seconds')
+    assert_equal second_party, entry.fetch('party')
+  end
+
+  def test_rejects_invalid_party_metadata_without_creating_a_version
+    response = upload(
+      party: [{ 'species_id' => 25, 'form' => 0, 'female' => false, 'shiny' => false, 'egg' => false, 'level' => 99 }]
+    )
+
+    assert_equal 400, response.fetch(:status)
+    assert_equal 'validation_failed', response_body(response).fetch('code')
+    assert_empty @repository.list_slots('player-one')
+  end
+
   def test_requires_verified_owner_for_cloud_saves
     response = upload(token: 'unverified-token-player')
 
@@ -112,6 +217,17 @@ class ServerOpaqueSavesTest < Minitest::Test
     assert_equal 'email_unverified', response_body(response).fetch('code')
     assert_equal 'application/problem+json', response.fetch(:headers).fetch('Content-Type')
     assert response_body(response).key?('request_id')
+  end
+
+  def test_unverified_sessions_cannot_access_profile_but_can_read_public_ranking
+    %w[GET PATCH].each do |method|
+      response = request(method, '/v1/me/profile', token: 'unverified-token-player',
+                         body: method == 'PATCH' ? { 'public_alias' => 'Player_1' } : nil)
+      assert_equal 403, response.fetch(:status)
+      assert_equal 'email_unverified', response_body(response).fetch('code')
+    end
+    response = request('GET', '/v1/leaderboard', token: 'unverified-token-player')
+    assert_equal 200, response.fetch(:status)
   end
 
   def test_prevents_cross_account_download
@@ -159,6 +275,42 @@ class ServerOpaqueSavesTest < Minitest::Test
     assert_equal 409, response.fetch(:status)
   end
 
+  def test_released_alias_is_reserved_for_its_owner_for_ninety_days
+    start = Time.utc(2026, 1, 1)
+    @repository.update_profile('player-one', 'OldAlias', start)
+    assert_raises(DungeonCritters::OpaqueSaves::AliasCooldownError) do
+      @repository.update_profile('player-one', 'NewAlias', start + 30 * 86_400 - 1)
+    end
+    @repository.update_profile('player-one', 'NewAlias', start + 30 * 86_400)
+    assert_raises(DungeonCritters::OpaqueSaves::AliasUnavailableError) do
+      @repository.update_profile('player-two', 'oldalias', start + 120 * 86_400 - 1)
+    end
+    assert_equal 'oldalias', @repository.update_profile(
+      'player-two', 'oldalias', start + 120 * 86_400
+    ).fetch('public_alias')
+  end
+
+  def test_alias_owner_can_reclaim_a_released_alias_after_cooldown
+    start = Time.utc(2026, 1, 1)
+    @repository.update_profile('player-one', 'OldAlias', start)
+    @repository.update_profile('player-one', 'NewAlias', start + 30 * 86_400)
+    assert_equal 'OldAlias', @repository.update_profile(
+      'player-one', 'OldAlias', start + 60 * 86_400
+    ).fetch('public_alias')
+  end
+
+  def test_reserved_alias_is_reported_as_unavailable_by_profile_api
+    start = Time.utc(2026, 1, 1)
+    @repository.update_profile('player-one', 'OldAlias', start)
+    @repository.update_profile('player-one', 'NewAlias', start + 30 * 86_400)
+    @app = DungeonCritters::OpaqueSaves::App.new(
+      repository: @repository, compatible_build: COMPATIBLE_BUILD, clock: -> { start + 31 * 86_400 }
+    )
+    response = request('PATCH', '/v1/me/profile', token: 'access-token-player-two', body: { 'public_alias' => 'OLDALIAS' })
+    assert_equal 409, response.fetch(:status)
+    assert_equal 'alias_unavailable', response_body(response).fetch('code')
+  end
+
   def test_profile_identity_is_private_and_version_listing_returns_current_pointer
     profile = request('GET', '/v1/me/profile', token: 'access-token-player-one')
     assert_equal 'player-one', response_body(profile).fetch('user_id')
@@ -173,7 +325,7 @@ class ServerOpaqueSavesTest < Minitest::Test
     @repository = DungeonCritters::OpaqueSaves::InMemoryRepository.new(clock: -> { now })
     @repository.add_token('access-token-player-one', user_id: 'player-one')
     @repository.add_token('access-token-player-two', user_id: 'player-two')
-    @app = DungeonCritters::OpaqueSaves::App.new(repository: @repository, clock: -> { now })
+    @app = DungeonCritters::OpaqueSaves::App.new(repository: @repository, clock: -> { now }, compatible_build: COMPATIBLE_BUILD)
     parent = nil
     11.times do |index|
       result = response_body(upload(
@@ -195,7 +347,7 @@ class ServerOpaqueSavesTest < Minitest::Test
     now = Time.utc(2026, 1, 1)
     @repository = DungeonCritters::OpaqueSaves::InMemoryRepository.new(clock: -> { now })
     @repository.add_token('access-token-player-one', user_id: 'player-one')
-    @app = DungeonCritters::OpaqueSaves::App.new(repository: @repository, clock: -> { now })
+    @app = DungeonCritters::OpaqueSaves::App.new(repository: @repository, clock: -> { now }, compatible_build: COMPATIBLE_BUILD)
     first = response_body(upload)
 
     now += 91 * 24 * 60 * 60
@@ -225,31 +377,35 @@ class ServerOpaqueSavesTest < Minitest::Test
     payload_sha256: Digest::SHA256.hexdigest(payload),
     upload_id: @upload_id,
     parent_version_id: nil,
-    score: { 'medals' => 5, 'species_caught' => 12, 'play_time_seconds' => 3_600 }
+    score: { 'medals' => 5, 'species_caught' => 12, 'play_time_seconds' => 3_600 },
+    party: nil,
+    build_override: {}
   )
+    body = {
+      'upload_id' => upload_id,
+      'parent_version_id' => parent_version_id,
+      'game_version' => '1.0.0',
+      'psdk_version' => '3.0.6',
+      'compatibility_id' => 'build-a',
+      'payload_base64' => payload_base64,
+      'payload_sha256' => payload_sha256,
+      'client_score' => score
+    }
+    body['party'] = party unless party.nil?
     request(
       'POST',
       '/v1/saves/1/versions',
       token: token,
-      body: {
-        'upload_id' => upload_id,
-        'parent_version_id' => parent_version_id,
-        'game_version' => '1.0.0',
-        'psdk_version' => '3.0.6',
-        'compatibility_id' => 'build-a',
-        'payload_base64' => payload_base64,
-        'payload_sha256' => payload_sha256,
-        'client_score' => score
-      }
+      body: body.merge(build_override)
     )
   end
 
-  def request(method, path, token: nil, body: nil)
+  def request(method, path, token: nil, body: nil, query: '')
     payload = body && JSON.generate(body)
     status, headers, response = @app.call(
       'REQUEST_METHOD' => method,
       'PATH_INFO' => path,
-      'QUERY_STRING' => '',
+      'QUERY_STRING' => query,
       'CONTENT_LENGTH' => payload ? payload.bytesize.to_s : '0',
       'HTTP_AUTHORIZATION' => token && "Bearer #{token}",
       'rack.input' => StringIO.new(payload.to_s)

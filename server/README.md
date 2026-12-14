@@ -42,7 +42,7 @@ usar `onboarding@resend.dev`; otros destinatarios requieren un dominio propio
 verificado.
 
 `ruby tools\prepare_isolated_staging_sql.rb` genera SQL transaccional para
-crear `dungeon_critters_staging` a partir de las ocho migraciones vigentes;
+crear `dungeon_critters_staging` a partir de las nueve migraciones vigentes;
 falla si el esquema ya existe, no modifica `public` y revoca acceso de PUBLIC,
 anon, authenticated y service_role al esquema y sus tablas. Antes de ejecutar
 el SQL, verificar que el proyecto de Supabase es el destino autorizado. Todavía
@@ -77,9 +77,16 @@ Las partidas se transportan como Base64 de los bytes nativos; el servidor
 valida tamaño/hash y nunca deserializa `Marshal`. El score es declarado por el
 cliente. `GET /v1/leaderboard` es público y devuelve `is_self` como booleano;
 solo una sesión verificada marca la fila propia y la respuesta nunca expone
-`user_id`. Ejecutar `002_opaque_saves_and_leaderboard.sql` en una base local
-de prueba antes de cualquier entorno compartido; no aplicar migraciones remotas
-sin aprobación.
+`user_id`. El orden es medallas desc, especies desc, tiempo desc y fecha asc.
+Aplicar `002_opaque_saves_and_leaderboard.sql` y, en bases existentes,
+`010_leaderboard_party.sql` antes de desplegar el servidor que lee
+`leaderboard_entries.party`; no aplicar migraciones remotas sin aprobación.
+
+`POST /v1/saves/{slot}/versions` acepta un campo opcional `party` con hasta seis
+objetos `{species_id, form, female, shiny, egg}`. El servidor los valida y los
+guarda para la fila pública del ranking. `GET /v1/leaderboard?include_party=1`
+añade `party` a cada entrada; sin ese parámetro se conserva el contrato de siete
+campos. El cliente antiguo sigue funcionando sin enviar party y sin pedirla.
 
 El cliente del juego necesita `DUNGEON_CRITTERS_API_URL`,
 `DUNGEON_CRITTERS_CA_FILE` y `DUNGEON_CRITTERS_COMPATIBILITY_ID`. El último

@@ -3,7 +3,10 @@
 schema = ARGV.fetch(0, 'dungeon_critters_staging')
 abort 'Invalid schema name' unless schema.match?(/\A[a-z][a-z0-9_]{0,62}\z/)
 
-migrations = %w[001_sessions.sql 002_opaque_saves_and_leaderboard.sql].map do |name|
+migrations = %w[001_sessions.sql 002_opaque_saves_and_leaderboard.sql 003_access_token_expiry.sql
+                004_verification_expiry.sql 005_alias_reservations.sql 006_password_attempts.sql
+                007_ip_request_limits.sql 008_account_recovery.sql
+                010_leaderboard_party.sql].map do |name|
   File.read(File.expand_path("../server/db/#{name}", __dir__))
 end
 

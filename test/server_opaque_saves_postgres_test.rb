@@ -24,7 +24,9 @@ if ENV.key?('TEST_DATABASE_URL')
       @schema = schema
       database.query = URI.encode_www_form(options: "-csearch_path=#{@schema}")
       @connection = PG.connect(database.to_s)
-      %w[001_sessions.sql 002_opaque_saves_and_leaderboard.sql].each do |migration|
+      %w[001_sessions.sql 002_opaque_saves_and_leaderboard.sql 003_access_token_expiry.sql
+         004_verification_expiry.sql 005_alias_reservations.sql 006_password_attempts.sql
+         007_ip_request_limits.sql 008_account_recovery.sql 010_leaderboard_party.sql].each do |migration|
         @connection.exec(File.read(File.expand_path("../server/db/#{migration}", __dir__)))
       end
       @users = {}
@@ -43,7 +45,11 @@ if ENV.key?('TEST_DATABASE_URL')
       end
       @database_url = database.to_s
       @repository = DungeonCritters::OpaqueSaves::PostgresRepository.new(database.to_s)
-      @app = DungeonCritters::OpaqueSaves::App.new(repository: @repository)
+      @app = DungeonCritters::OpaqueSaves::App.new(
+        repository: @repository,
+        compatible_build: { 'game_version' => 'test-build', 'psdk_version' => '3.0.6',
+                            'compatibility_id' => 'postgres-test-build' }
+      )
     end
 
     def teardown
@@ -75,6 +81,316 @@ if ENV.key?('TEST_DATABASE_URL')
       assert_equal 1, count('save_versions')
     end
 
+    def test_build_gate_rejects_new_incompatible_upload_but_allows_idempotent_replay
+      body = upload_body
+      status, original = upload(body)
+      assert_equal 201, status
+      @app = DungeonCritters::OpaqueSaves::App.new(
+        repository: @repository,
+        compatible_build: { 'game_version' => 'test-build', 'psdk_version' => '3.0.6',
+                            'compatibility_id' => 'new-test-build' }
+      )
+      status, replay = upload(body)
+      assert_equal 201, status
+      assert_equal original, replay
+      status, error = upload(body.merge('upload_id' => SecureRandom.hex(16)))
+      assert_equal 422, status
+      assert_equal 'incompatible_build', error.fetch('code')
+      assert_equal 1, count('save_versions')
+    end
+
+    def test_expired_access_token_cannot_use_cloud_api
+      @connection.exec_params(
+        "UPDATE sessions SET access_expires_at = now() - interval '1 second' WHERE user_id = $1",
+        [@users.fetch('one')]
+      )
+      status, = request('GET', '/v1/saves')
+      assert_equal 401, status
+    end
+
+    def test_unverified_session_becomes_authorized_only_after_database_verification
+      hasher = Object.new
+      def hasher.verify(_password, _digest) = true
+      store = DungeonCritters::Server::PostgresStore.new(@database_url)
+      sessions = DungeonCritters::Server::SessionService.new(store: store, hasher: hasher)
+      tokens = sessions.login(email: 'unverified@example.invalid', password: 'synthetic')
+      assert_equal false, tokens.fetch('email_verified')
+      assert_equal false, sessions.current(access_token: tokens.fetch('access_token')).fetch('email_verified')
+      assert_equal 403, request('GET', '/v1/me/profile', token: tokens.fetch('access_token')).first
+      assert_equal 403, request('GET', '/v1/saves', token: tokens.fetch('access_token')).first
+      assert_equal 200, request('GET', '/v1/leaderboard', token: tokens.fetch('access_token')).first
+
+      @connection.exec_params('UPDATE users SET verified_at = now() WHERE id = $1', [@users.fetch('unverified')])
+      assert_equal true, sessions.current(access_token: tokens.fetch('access_token')).fetch('email_verified')
+      renewed = sessions.renew(refresh_token: tokens.fetch('refresh_token'))
+      assert_equal true, renewed.fetch('email_verified')
+      assert_equal 200, request('GET', '/v1/me/profile', token: renewed.fetch('access_token')).first
+      assert_equal 200, request('GET', '/v1/saves', token: renewed.fetch('access_token')).first
+    end
+
+    def test_expired_access_can_be_refreshed_through_postgres_account_store
+      now = Time.now.utc - 901
+      hasher = Object.new
+      hasher.define_singleton_method(:verify) { |_password, _digest| true }
+      store = DungeonCritters::Server::PostgresStore.new(@database_url)
+      sessions = DungeonCritters::Server::SessionService.new(store: store, hasher: hasher, clock: -> { now })
+      tokens = sessions.login(email: 'one@example.invalid', password: 'synthetic')
+      status, = request('GET', '/v1/saves', token: tokens.fetch('access_token'))
+      assert_equal 401, status
+      now = Time.now.utc
+      renewed = sessions.renew(refresh_token: tokens.fetch('refresh_token'))
+      status, = request('GET', '/v1/saves', token: renewed.fetch('access_token'))
+      assert_equal 200, status
+      status, = request('GET', '/v1/saves', token: tokens.fetch('access_token'))
+      assert_equal 401, status
+    end
+
+    def test_verification_resend_is_persisted_and_limited_across_account_stores
+      now = Time.now.utc
+      hasher = Object.new
+      hasher.define_singleton_method(:digest) { |password| "digest:#{password}" }
+      hasher.define_singleton_method(:verify) { |password, digest| digest == "digest:#{password}" }
+      messages = []
+      mailer = Object.new
+      mailer.define_singleton_method(:send_verification) { |email:, token:| messages << { email: email, token: token } }
+      first = DungeonCritters::Server::AccountService.new(
+        store: DungeonCritters::Server::PostgresStore.new(@database_url),
+        hasher: hasher, mailer: mailer, clock: -> { now }
+      )
+      second = DungeonCritters::Server::AccountService.new(
+        store: DungeonCritters::Server::PostgresStore.new(@database_url),
+        hasher: hasher, mailer: mailer, clock: -> { now }
+      )
+      first.register(email: 'resend@example.invalid', password: 'a secure password')
+      assert_raises(DungeonCritters::Server::RateLimitError) do
+        second.resend_verification(email: 'resend@example.invalid', password: 'a secure password')
+      end
+      now += 60
+      second.resend_verification(email: 'resend@example.invalid', password: 'a secure password')
+      assert_raises(DungeonCritters::Server::AuthenticationError) do
+        first.verify_email(token: messages.first.fetch(:token))
+      end
+      assert_equal({ 'verified' => true }, first.verify_email(token: messages.last.fetch(:token)))
+    end
+
+    def test_recovery_is_persistent_and_only_one_concurrent_redemption_succeeds
+      now = Time.now.utc
+      messages = []
+      delivery = Object.new
+      delivery.define_singleton_method(:ensure_available!) { true }
+      delivery.define_singleton_method(:enqueue) { |email:, token:| messages << { email: email, token: token } }
+      stores = Array.new(2) { DungeonCritters::Server::PostgresStore.new(@database_url) }
+      recoveries = stores.map do |store|
+        DungeonCritters::Server::RecoveryService.new(store: store, delivery: delivery, clock: -> { now })
+      end
+      sessions = stores.map do |store|
+        DungeonCritters::Server::SessionService.new(store: store, hasher: nil, clock: -> { now })
+      end
+      recoveries.first.request(email: 'one@example.invalid')
+      token = messages.last.fetch(:token)
+      recoveries.last.request(email: 'absent@example.invalid')
+      assert_nil messages.last.fetch(:email)
+      assert_raises(DungeonCritters::Server::RateLimitError) do
+        recoveries.last.request(email: 'one@example.invalid')
+      end
+      now += 60
+      recoveries.last.request(email: 'one@example.invalid')
+      other_token = messages.last.fetch(:token)
+      results = concurrently do |index|
+        sessions[index].recover(token: token)
+      rescue DungeonCritters::Server::AuthenticationError
+        :invalid
+      end
+      assert_equal 1, results.count(:invalid)
+      fresh = results.find { |result| result.is_a?(Hash) }
+      refute_empty fresh.fetch('refresh_token')
+      assert_raises(DungeonCritters::Server::AuthenticationError) { sessions.first.recover(token: other_token) }
+      assert_raises(DungeonCritters::Server::AuthenticationError) { sessions.first.current(access_token: 'one') }
+      assert_equal @users.fetch('one'), sessions.last.current(access_token: fresh.fetch('access_token')).fetch('user_id')
+    end
+
+    def test_password_attempt_limit_survives_another_account_store
+      now = Time.now.utc
+      hasher = Object.new
+      hasher.define_singleton_method(:verify) { |_password, _digest| false }
+      services = Array.new(2) do
+        DungeonCritters::Server::SessionService.new(
+          store: DungeonCritters::Server::PostgresStore.new(@database_url),
+          hasher: hasher, clock: -> { now }
+        )
+      end
+      3.times do |index|
+        assert_raises(DungeonCritters::Server::AuthenticationError) do
+          services[index % 2].login(email: 'absent@example.invalid', password: 'wrong')
+        end
+      end
+      assert_raises(DungeonCritters::Server::RateLimitError) do
+        services.last.login(email: 'absent@example.invalid', password: 'wrong')
+      end
+      now += 30
+      assert_raises(DungeonCritters::Server::AuthenticationError) do
+        services.first.login(email: 'absent@example.invalid', password: 'wrong')
+      end
+    end
+
+    def test_successful_password_clears_persistent_backoff
+      now = Time.now.utc
+      @connection.exec_params('UPDATE users SET password_digest = $1 WHERE id = $2',
+                              ['digest:correct-password', @users.fetch('one')])
+      hasher = Object.new
+      hasher.define_singleton_method(:verify) { |password, digest| digest == "digest:#{password}" }
+      services = Array.new(2) do
+        DungeonCritters::Server::SessionService.new(
+          store: DungeonCritters::Server::PostgresStore.new(@database_url),
+          hasher: hasher, clock: -> { now }
+        )
+      end
+      3.times do
+        assert_raises(DungeonCritters::Server::AuthenticationError) do
+          services.first.login(email: 'one@example.invalid', password: 'wrong')
+        end
+      end
+      now += 30
+      refute_empty services.last.login(email: 'one@example.invalid', password: 'correct-password').fetch('access_token')
+      3.times do
+        assert_raises(DungeonCritters::Server::AuthenticationError) do
+          services.last.login(email: 'one@example.invalid', password: 'wrong')
+        end
+      end
+      assert_raises(DungeonCritters::Server::RateLimitError) do
+        services.first.login(email: 'one@example.invalid', password: 'wrong')
+      end
+    end
+
+    def test_ip_limit_is_persistent_across_account_stores
+      now = Time.now.utc
+      resolver = DungeonCritters::Server::ClientAddress.new(trusted_proxies: [], require_proxy: false)
+      limiters = Array.new(2) do
+        DungeonCritters::Server::IpRequestLimiter.new(
+          store: DungeonCritters::Server::PostgresStore.new(@database_url), resolver: resolver, clock: -> { now }
+        )
+      end
+      env = { 'REMOTE_ADDR' => '203.0.113.10' }
+      30.times { |index| assert limiters[index % 2].check!(env) }
+      assert_raises(DungeonCritters::Server::RateLimitError) { limiters.first.check!(env) }
+      assert_raises(DungeonCritters::Server::RateLimitError) { limiters.last.check!(env) }
+      now += 60
+      assert limiters.last.check!(env)
+    end
+
+    def test_deployed_config_requires_a_configured_trusted_proxy
+      require 'rack'
+      previous_database = ENV['DATABASE_URL']
+      previous_proxies = ENV['DUNGEON_CRITTERS_TRUSTED_PROXIES']
+      ENV['DATABASE_URL'] = @database_url
+      ENV.delete('DUNGEON_CRITTERS_TRUSTED_PROXIES')
+      config = File.expand_path('../server/config.ru', __dir__)
+      app, = Rack::Builder.parse_file(config)
+      payload = JSON.generate('email' => 'unknown@example.invalid', 'password' => 'wrong')
+      env = {
+        'REQUEST_METHOD' => 'POST', 'PATH_INFO' => '/v1/sessions', 'CONTENT_LENGTH' => payload.bytesize.to_s,
+        'REMOTE_ADDR' => '127.0.0.1', 'HTTP_X_FORWARDED_FOR' => '203.0.113.1'
+      }
+      assert_equal 503, app.call(env.merge('rack.input' => StringIO.new(payload))).first
+      assert_equal 200, app.call(
+        'REQUEST_METHOD' => 'GET', 'PATH_INFO' => '/health', 'rack.input' => StringIO.new
+      ).first
+      ENV['DUNGEON_CRITTERS_TRUSTED_PROXIES'] = '127.0.0.1/32'
+      app, = Rack::Builder.parse_file(config)
+      assert_equal 401, app.call(env.merge('rack.input' => StringIO.new(payload))).first
+    ensure
+      ENV['DATABASE_URL'] = previous_database
+      ENV['DUNGEON_CRITTERS_TRUSTED_PROXIES'] = previous_proxies
+    end
+
+    def test_mail_provider_errors_are_redacted_and_roll_back_account_creation
+      require 'resend'
+      hasher = Object.new
+      hasher.define_singleton_method(:digest) { |password| "digest:#{password}" }
+      store = DungeonCritters::Server::PostgresStore.new(@database_url)
+      accounts = DungeonCritters::Server::AccountService.new(
+        store: store, hasher: hasher,
+        mailer: DungeonCritters::Server::ResendMailer.new(api_key: 'synthetic', from: 'sender@example.invalid')
+      )
+      sessions = DungeonCritters::Server::SessionService.new(store: store, hasher: hasher)
+      app = DungeonCritters::Server::App.new(account_service: accounts, session_service: sessions)
+      payload = JSON.generate('email' => 'private@example.invalid', 'password' => 'a secure password')
+      Resend::Emails.stub(:send, ->(*) { raise Resend::Error.new('private@example.invalid secret-token') }) do
+        status, _, body = app.call(
+          'REQUEST_METHOD' => 'POST', 'PATH_INFO' => '/v1/accounts',
+          'CONTENT_LENGTH' => payload.bytesize.to_s, 'rack.input' => StringIO.new(payload)
+        )
+        assert_equal 503, status
+        refute_includes body.join, 'private@example.invalid'
+        refute_includes body.join, 'secret-token'
+      end
+      assert_equal '0', @connection.exec("SELECT count(*) FROM users WHERE email = 'private@example.invalid'").first.fetch('count')
+    end
+
+    def test_expiry_migration_preserves_refresh_and_bounds_existing_access
+      schema = "access_migration_test_#{SecureRandom.hex(12)}"
+      @admin.exec("CREATE SCHEMA #{PG::Connection.quote_ident(schema)}")
+      created = true
+      database = URI.parse(ENV.fetch('TEST_DATABASE_URL'))
+      database.query = URI.encode_www_form(options: "-csearch_path=#{schema}")
+      connection = PG.connect(database.to_s)
+      connection.exec(File.read(File.expand_path('../server/db/001_sessions.sql', __dir__)))
+      user_id = SecureRandom.uuid
+      connection.exec_params(
+        'INSERT INTO users (id, email, password_digest) VALUES ($1, $2, $3)',
+        [user_id, 'migration@example.invalid', 'synthetic']
+      )
+      connection.exec_params(
+        "INSERT INTO sessions (id, user_id, access_token_digest, refresh_token_digest, expires_at)
+         VALUES ($1, $2, $3, $4, now() + interval '30 days')",
+        [SecureRandom.uuid, user_id, 'synthetic-access', 'synthetic-refresh']
+      )
+      connection.exec(File.read(File.expand_path('../server/db/003_access_token_expiry.sql', __dir__)))
+      result = connection.exec(
+        "SELECT access_expires_at <= now() + interval '15 minutes' AS access_bounded,
+                expires_at > now() + interval '29 days' AS refresh_preserved FROM sessions"
+      ).first
+      assert_equal 't', result.fetch('access_bounded')
+      assert_equal 't', result.fetch('refresh_preserved')
+    ensure
+      connection&.finish
+      @admin.exec("DROP SCHEMA #{PG::Connection.quote_ident(schema)} CASCADE") if created && @admin
+    end
+
+    def test_verification_expiry_migration_corrects_legacy_links_without_extending_them
+      schema = "verification_migration_test_#{SecureRandom.hex(12)}"
+      @admin.exec("CREATE SCHEMA #{PG::Connection.quote_ident(schema)}")
+      created = true
+      database = URI.parse(ENV.fetch('TEST_DATABASE_URL'))
+      database.query = URI.encode_www_form(options: "-csearch_path=#{schema}")
+      connection = PG.connect(database.to_s)
+      connection.exec(File.read(File.expand_path('../server/db/001_sessions.sql', __dir__)))
+      user_id = SecureRandom.uuid
+      connection.exec_params(
+        'INSERT INTO users (id, email, password_digest) VALUES ($1, $2, $3)',
+        [user_id, 'verification-migration@example.invalid', 'synthetic']
+      )
+      connection.exec_params(
+        "INSERT INTO email_verifications (token_digest, user_id, expires_at, used_at) VALUES
+         ('recent', $1, now() + interval '23 hours 50 minutes', NULL),
+         ('old', $1, now() + interval '23 hours 29 minutes', NULL),
+         ('used', $1, now() + interval '24 hours', now())", [user_id]
+      )
+      connection.exec(File.read(File.expand_path('../server/db/004_verification_expiry.sql', __dir__)))
+      result = connection.exec(
+        "SELECT token_digest, expires_at > now() AS active,
+                expires_at <= now() + interval '20 minutes' AS at_most_twenty_minutes
+         FROM email_verifications ORDER BY token_digest"
+      ).to_a.to_h { |row| [row.fetch('token_digest'), row] }
+      assert_equal 'f', result.fetch('old').fetch('active')
+      assert_equal 't', result.fetch('recent').fetch('active')
+      assert_equal 't', result.fetch('recent').fetch('at_most_twenty_minutes')
+      assert_equal 'f', result.fetch('used').fetch('at_most_twenty_minutes')
+    ensure
+      connection&.finish
+      @admin.exec("DROP SCHEMA #{PG::Connection.quote_ident(schema)} CASCADE") if created && @admin
+    end
+
     def test_isolated_staging_sql_creates_private_schema_and_refuses_existing_schema
       schema = "opaque_staging_test_#{SecureRandom.hex(12)}"
       sql, status = Open3.capture2(
@@ -87,7 +403,7 @@ if ENV.key?('TEST_DATABASE_URL')
       tables = @admin.exec_params(
         'SELECT count(*) FROM information_schema.tables WHERE table_schema = $1', [schema]
       ).first.fetch('count')
-      assert_equal '8', tables
+      assert_equal '13', tables
       public_privileges = @admin.exec_params(
         'SELECT count(*) FROM pg_namespace n, aclexplode(n.nspacl) acl WHERE n.nspname = $1 AND acl.grantee = 0',
         [schema]
@@ -96,7 +412,7 @@ if ENV.key?('TEST_DATABASE_URL')
       assert_equal before, @admin.exec("SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public'").first.fetch('count')
       assert_raises(PG::DuplicateSchema) { @admin.exec(sql) }
       @admin.exec('ROLLBACK')
-      assert_equal '8', @admin.exec_params(
+      assert_equal '13', @admin.exec_params(
         'SELECT count(*) FROM information_schema.tables WHERE table_schema = $1', [schema]
       ).first.fetch('count')
     ensure
@@ -123,7 +439,7 @@ if ENV.key?('TEST_DATABASE_URL')
       assert_equal 't', @admin.exec_params('SELECT has_schema_privilege($1, $2, $3) AS allowed', [role, @schema, 'USAGE']).first.fetch('allowed')
       assert_equal 't', @admin.exec_params('SELECT has_table_privilege($1, $2, $3) AS allowed', [role, table, 'SELECT']).first.fetch('allowed')
       assert_equal 'f', @admin.exec_params('SELECT has_table_privilege($1, $2, $3) AS allowed', [role, table, 'TRUNCATE']).first.fetch('allowed')
-      assert_equal '8', @admin.exec_params(
+      assert_equal '13', @admin.exec_params(
         'SELECT count(*) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
          WHERE n.nspname=$1 AND c.relkind=$2 AND c.relrowsecurity', [@schema, 'r']
       ).first.fetch('count')
@@ -227,6 +543,25 @@ if ENV.key?('TEST_DATABASE_URL')
       assert_nil second.fetch('next_cursor')
     end
 
+    def test_leaderboard_orders_more_play_time_first_and_returns_party
+      @repository.update_profile(@users.fetch('one'), 'PlayerOne', Time.now.utc)
+      @repository.update_profile(@users.fetch('two'), 'PlayerTwo', Time.now.utc)
+      party = [{ 'species_id' => 25, 'form' => 0, 'female' => false, 'shiny' => true, 'egg' => false }]
+      upload(upload_body(medals: 5, play_time: 100, party: party))
+      upload(upload_body(medals: 5, play_time: 200, party: party), token: 'two')
+
+      status, page = request('GET', '/v1/leaderboard', query: 'include_party=1')
+      assert_equal 200, status
+      first = page.fetch('items').first
+      assert_equal 'PlayerTwo', first.fetch('alias')
+      assert_equal 200, first.fetch('play_time_seconds')
+      assert_equal party, first.fetch('party')
+
+      status, plain = request('GET', '/v1/leaderboard')
+      assert_equal 200, status
+      refute_includes plain.fetch('items').first.keys, 'party'
+    end
+
     def test_equal_score_keeps_the_first_accepted_result
       @repository.update_profile(@users.fetch('one'), 'PlayerOne', Time.now.utc)
       _status, first = upload(upload_body)
@@ -245,6 +580,48 @@ if ENV.key?('TEST_DATABASE_URL')
         @repository.update_profile(@users.fetch('one'), 'NewAlias', Time.now.utc)
       end
       assert_equal 'PlayerOne', @repository.profile(@users.fetch('one')).fetch('public_alias')
+    end
+
+    def test_released_alias_reservation_survives_repository_restart
+      start = Time.utc(2026, 1, 1)
+      @repository.update_profile(@users.fetch('one'), 'OldAlias', start)
+      @repository.update_profile(@users.fetch('one'), 'NewAlias', start + 30 * 86_400)
+      other_repository = DungeonCritters::OpaqueSaves::PostgresRepository.new(@database_url)
+      assert_raises(DungeonCritters::OpaqueSaves::AliasUnavailableError) do
+        other_repository.update_profile(@users.fetch('two'), 'oldalias', start + 120 * 86_400 - 1)
+      end
+      assert_equal 'OldAlias', other_repository.update_profile(
+        @users.fetch('one'), 'OldAlias', start + 60 * 86_400
+      ).fetch('public_alias')
+    end
+
+    def test_released_alias_becomes_available_after_ninety_days
+      start = Time.utc(2026, 1, 1)
+      @repository.update_profile(@users.fetch('one'), 'OldAlias', start)
+      @repository.update_profile(@users.fetch('one'), 'NewAlias', start + 30 * 86_400)
+      assert_equal 'oldalias', @repository.update_profile(
+        @users.fetch('two'), 'oldalias', start + 120 * 86_400
+      ).fetch('public_alias')
+    end
+
+    def test_release_and_concurrent_claim_cannot_bypass_reservation
+      start = Time.utc(2026, 1, 1)
+      @repository.update_profile(@users.fetch('one'), 'OldAlias', start)
+      second = DungeonCritters::OpaqueSaves::PostgresRepository.new(@database_url)
+      results = concurrently do |index|
+        if index.zero?
+          @repository.update_profile(@users.fetch('one'), 'NewAlias', start + 30 * 86_400)
+        else
+          begin
+            second.update_profile(@users.fetch('two'), 'oldalias', start + 30 * 86_400)
+          rescue DungeonCritters::OpaqueSaves::AliasUnavailableError
+            :unavailable
+          end
+        end
+      end
+      assert_equal 'NewAlias', results.first.fetch('public_alias')
+      assert_equal :unavailable, results.last
+      assert_nil second.profile(@users.fetch('two')).fetch('public_alias')
     end
 
     def test_late_database_failure_rolls_back_slot_version_and_ranking
@@ -318,8 +695,8 @@ if ENV.key?('TEST_DATABASE_URL')
 
     private
 
-    def upload_body(payload: "\x00DUNCR\xFFopaque save".b, parent: nil, medals: 5)
-      {
+    def upload_body(payload: "\x00DUNCR\xFFopaque save".b, parent: nil, medals: 5, play_time: 3_600, party: nil)
+      body = {
         'upload_id' => SecureRandom.hex(16),
         'parent_version_id' => parent,
         'game_version' => 'test-build',
@@ -327,8 +704,10 @@ if ENV.key?('TEST_DATABASE_URL')
         'compatibility_id' => 'postgres-test-build',
         'payload_base64' => Base64.strict_encode64(payload),
         'payload_sha256' => Digest::SHA256.hexdigest(payload),
-        'client_score' => { 'medals' => medals, 'species_caught' => 12, 'play_time_seconds' => 3_600 }
+        'client_score' => { 'medals' => medals, 'species_caught' => 12, 'play_time_seconds' => play_time }
       }
+      body['party'] = party unless party.nil?
+      body
     end
 
     def upload(body, token: 'one')
